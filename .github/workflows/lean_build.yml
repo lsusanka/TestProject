@@ -1,0 +1,16 @@
+name: Lean build
+
+# GitHub rebuilds the project from a clean copy after every push.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: leanprover/lean-action@v1

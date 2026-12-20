@@ -1949,6 +1949,10 @@ def find_project(start):
         d = parent
 
 
+def is_lean_project(d):
+    return any(os.path.exists(os.path.join(d, n)) for n in ("lean-toolchain", "lakefile.toml", "lakefile.lean"))
+
+
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="Lean project panel")
@@ -1957,12 +1961,16 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--no-browser", action="store_true", help="do not open the page in a browser")
     args = ap.parse_args(argv)
-    # Which project?  The one named on the command line; else the one this panel lies in;
-    # else the one the terminal is in (the panel may be kept elsewhere, for example in Dropbox).
+    # Which project?  The one named on the command line; else the Lean project this panel lies
+    # in (its folder `panel`); else the one the terminal is in, for the panel may be kept
+    # elsewhere, for example in Dropbox.  A folder above the panel that merely happens to be
+    # under Git (a home folder, say) does not outrank the terminal's project.
     if args.project:
         root = find_project(args.project)
     else:
-        root = find_project(os.path.dirname(HERE)) or find_project(os.getcwd())
+        own = find_project(os.path.dirname(HERE))
+        here = find_project(os.getcwd())
+        root = own if own and is_lean_project(own) else (here or own)
     if root is None:
         print("The panel does not know which project to show.")
         print("")

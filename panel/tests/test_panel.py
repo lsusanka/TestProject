@@ -924,8 +924,8 @@ class CommandLineTests(unittest.TestCase):
             p.stdout.close()
         self.sb.close()
 
-    def start(self, argv):
-        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    def start(self, argv, cwd=None):
+        p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.procs.append(p)
         seen = []
         deadline = time.time() + 30
@@ -1015,6 +1015,31 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(self.call(port, key, "/api/ping")["project"], real)
         self.call(port, key, "/api/quit", {})
         self.assertEqual(p.wait(timeout=15), 0)
+
+    def test_panel_kept_under_a_folder_that_is_under_git(self):
+        # Dropbox, or the home folder above it, may itself be under Git.  The panel still shows
+        # the project the terminal stands in, not that outer folder.
+        outer = os.path.join(self.sb.tmp, "home")
+        away = os.path.join(outer, "Dropbox", "Lean App Created by Claude")
+        os.makedirs(away)
+        sh(["git", "init", "-q"], outer)
+        shutil.copy(os.path.join(PANEL_DIR, "panel.py"), away)
+        shutil.copytree(os.path.join(PANEL_DIR, "page"), os.path.join(away, "page"))
+        p, port, key, text = self.start([sys.executable, "-B", os.path.join(away, "panel.py"), "--no-browser", "--port", "0"],
+                                        cwd=self.sb.work)
+        self.assertEqual(self.call(port, key, "/api/ping")["project"], os.path.realpath(self.sb.work))
+        self.call(port, key, "/api/quit", {})
+        self.assertEqual(p.wait(timeout=15), 0)
+        # With the terminal standing nowhere in particular, the outer folder is all there is.
+        elsewhere = tempfile.mkdtemp(prefix="nowhere-")
+        try:
+            p, port, key, text = self.start([sys.executable, "-B", os.path.join(away, "panel.py"), "--no-browser", "--port", "0"],
+                                            cwd=elsewhere)
+            self.assertEqual(self.call(port, key, "/api/ping")["project"], os.path.realpath(outer))
+            self.call(port, key, "/api/quit", {})
+            self.assertEqual(p.wait(timeout=15), 0)
+        finally:
+            shutil.rmtree(elsewhere, ignore_errors=True)
 
     @unittest.skipUnless(HAVE_LAKE and os.name == "posix", "needs Lean")
     def test_closing_the_window_stops_lean_too(self):

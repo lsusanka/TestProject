@@ -203,9 +203,21 @@
       }
       return { text: "Ready", tone: "ok" };
     }
-    if (v.status === "starting") return { text: "Starting …", tone: "accent", title: v.stderr };
+    if (v.status === "starting") return { text: "Starting …", tone: "accent", title: v.stderr, note: leanStartNote(v.stderr) };
     if (v.status === "failed") return { text: "Did not start", tone: "bad", title: v.detail };
     return { text: "Not running", tone: "", title: v.detail };
+  }
+
+  // What Lean's installer last said while Lean starts, in plain words.  On a Mac that does not
+  // have the project's version of Lean yet, the first start downloads it, which can take long.
+  function leanStartNote(stderr) {
+    const lines = String(stderr || "").split("\n").map(s => s.split("\r").pop().trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (/\binstalling\b/i.test(lines[i])) return "Unpacking Lean …";
+      if (/\bdownloading\b/i.test(lines[i])) return "Downloading Lean for this project (several hundred MB). This can take long.";
+    }
+    const last = lines.length ? lines[lines.length - 1] : "";
+    return last.length > 100 ? last.slice(0, 100) + "…" : last;
   }
 
   function renderTop() {
@@ -266,6 +278,8 @@
     else if (b.time) sub = "Whole project: " + (b.ok ? "passed" : "failed") + " at " + clock(b.time);
     if (ls.tone === "bad" || ls.text === "Not running") {
       sub = el("span", null, el("a", { href: "#", text: "Start Lean again", onclick: e => { e.preventDefault(); restartLean(); } }));
+    } else if (ls.note) {
+      sub = ls.note;
     }
     chips.appendChild(chip("Lean", ls.text, sub, ls.tone, ls.title));
 
@@ -633,7 +647,23 @@
     const f = S.file;
     if (!f || !f.lean) { $("goalTitle").textContent = "Lean at this line"; box.appendChild(el("div", { class: "small muted", text: f ? "This is not a Lean file." : "" })); return; }
     const g = S.lastLean && S.lastLean.goals;
-    if (!g) { $("goalTitle").textContent = "Lean at this line"; box.appendChild(el("div", { class: "small muted", text: "Waiting for Lean …" })); return; }
+    if (!g) {
+      $("goalTitle").textContent = "Lean at this line";
+      const v = S.leanView || (S.st && S.st.lean) || {};
+      if (v.status === "failed") {
+        // The reason must be readable without hovering over the box at the top.
+        const block = el("div", { class: "goalblock" });
+        block.appendChild(el("div", { class: "head", text: "Lean did not start" }));
+        block.appendChild(el("pre", { class: "muted", text: v.detail || "Lean gave no reason." }));
+        box.appendChild(block);
+        box.appendChild(el("div", { class: "small muted", text: "In the box Lean at the top right, press Start Lean again. If it fails again, press Copy report for Claude and paste the report into your chat." }));
+        return;
+      }
+      box.appendChild(el("div", { class: "small muted", text: "Waiting for Lean …" }));
+      const note = v.status === "starting" ? leanStartNote(v.stderr) : "";
+      if (note) box.appendChild(el("div", { class: "small muted", text: note }));
+      return;
+    }
     $("goalTitle").textContent = "Lean at line " + (g.line + 1);
     if (!g.blocks.length) {
       box.appendChild(el("div", { class: "small muted", text: "Nothing to show at this line. Click a line inside a proof to see what is known there and what remains to be shown." }));
@@ -875,6 +905,7 @@
     S.st = st;
     if (!S.leanBusy && st.lean) S.leanView = st.lean;
     renderAll();
+    if (!(S.lastLean && S.lastLean.goals)) renderGoals();   // until Lean is ready, that column says why
     checkFileOnDisk();
     if (changed) { await loadFiles(); renderFiles(); }
   }

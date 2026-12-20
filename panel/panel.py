@@ -1,0 +1,2010 @@
+#!/usr/bin/env python3
+"""Lean project panel: a small web server that runs on your own computer.
+
+It shows one page with the state of a Lean project that is kept in Git and
+on GitHub, and it runs a fixed set of Git and Lean commands when a button on
+that page is pressed.  Every command it runs is shown on the page.
+
+Standard library only.  Python 3.8 or later.
+Start it with:   python3 panel/panel.py        (from the project folder)
+"""
+import collections
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import platform
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, quote, unquote
+
+VERSION = "0.1 (19 December 2026)"
+HERE = os.path.dirname(os.path.abspath(__file__))
+PAGE_DIR = os.path.join(HERE, "page")
+STANDARD_AXIOMS = ("propext", "Classical.choice", "Quot.sound")
+EDITABLE = (".lean", ".md", ".txt")
+VIEWABLE = EDITABLE + (".toml", ".json", ".yml", ".yaml")
+MAX_FILE = 2 * 1024 * 1024
+STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/editor.bundle.js": ("editor.bundle.js", "text/javascript; charset=utf-8"),
+    "/abbreviations.json": ("abbreviations.json", "application/json; charset=utf-8"),
+}
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+_SECRETS = [
+    (re.compile(r"(https?://)[^/\s:@]+(?::[^/\s@]*)?@"), r"\1***@"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{6,}"), "gh*_***"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{6,}"), "github_pat_***"),
+]
+
+
+def redact(text):
+    """Remove anything that looks like a credential before text is shown or copied."""
+    for pat, rep in _SECRETS:
+        text = pat.sub(rep, text)
+    return text
+
+
+def tail(text, lines=60, chars=6000):
+    parts = text.rstrip("\n").split("\n")
+    if len(parts) > lines:
+        parts = ["... (%d earlier lines not shown)" % (len(parts) - lines)] + parts[-lines:]
+    out = "\n".join(parts)
+    if len(out) > chars:
+        out = "... " + out[-chars:]
+    return out
+
+
+def utf16_len(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def utf16_to_index(s, col):
+    """Convert a column counted in UTF-16 units (as Lean and browsers count) to a Python index."""
+    n = 0
+    for i, ch in enumerate(s):
+        if n >= col:
+            return i
+        n += 2 if ord(ch) > 0xFFFF else 1
+    return len(s)
+
+
+def child_env(for_git=False):
+    env = dict(os.environ)
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    elan = os.path.join(os.path.expanduser("~"), ".elan", "bin")
+    if os.path.isdir(elan) and elan not in parts:
+        parts.insert(0, elan)
+    for extra in ("/usr/local/bin", "/opt/homebrew/bin"):
+        if os.path.isdir(extra) and extra not in parts:
+            parts.append(extra)
+    env["PATH"] = os.pathsep.join(parts)
+    if for_git:
+        # Git must never stop to ask a question in a window nobody can see.
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GCM_INTERACTIVE"] = "never"
+        env["GIT_EDITOR"] = "true"
+        env["GIT_PAGER"] = "cat"
+        env["LC_ALL"] = "C"
+        for k in ("GIT_ASKPASS", "SSH_ASKPASS"):
+            env.pop(k, None)
+    return env
+
+
+def run(argv, cwd, env=None, timeout=60, shown=None):
+    """Run one program and wait for it.  Never uses a shell."""
+    t0 = time.time()
+    res = {"argv": argv, "shown": shown or " ".join(shlex.quote(a) for a in argv),
+           "code": None, "out": "", "err": "", "timed_out": False}
+    try:
+        p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=(os.name == "posix"))
+    except OSError as e:
+        res.update(code=127, err="%s could not be started: %s" % (argv[0], e))
+        res["seconds"] = 0.0
+        return res
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        res["timed_out"] = True
+        try:
+            if os.name == "posix":
+                os.killpg(p.pid, signal.SIGKILL)
+            else:
+                p.kill()
+        except OSError:
+            pass
+        out, err = p.communicate()
+    res["code"] = p.returncode
+    res["out"] = out.decode("utf-8", "replace")
+    res["err"] = err.decode("utf-8", "replace")
+    if res["timed_out"]:
+        res["err"] += "\n(stopped by the panel: no answer after %d seconds)" % timeout
+    res["seconds"] = round(time.time() - t0, 2)
+    return res
+
+
+def sha1_text(data):
+    return hashlib.sha1(data).hexdigest()
+
+
+# --------------------------------------------------------------------------
+# Activity: what the panel did, with the exact commands and their answers
+# --------------------------------------------------------------------------
+
+class Activity:
+    def __init__(self):
+        self.items = collections.deque(maxlen=80)
+        self.lock = threading.Lock()
+        self.seq = 0
+
+    def add(self, label, ok, summary, commands, quiet=False, detail=None):
+        cmds = []
+        for c in commands:
+            text = (c["out"] + ("\n" if c["out"] and c["err"] else "") + c["err"]).strip("\n")
+            cmds.append({"cmd": redact(c["shown"]), "code": c["code"], "seconds": c.get("seconds"),
+                         "output": redact(tail(text))})
+        with self.lock:
+            self.seq += 1
+            entry = {"id": self.seq, "time": time.time(), "label": label, "ok": bool(ok),
+                     "summary": redact(summary or ""), "commands": cmds, "quiet": quiet, "detail": detail}
+            self.items.append(entry)
+        return entry
+
+    def recent(self, n=15, include_quiet=False):
+        with self.lock:
+            items = [e for e in self.items if include_quiet or not e["quiet"]]
+        return items[-n:]
+
+
+# --------------------------------------------------------------------------
+# Git
+# --------------------------------------------------------------------------
+
+BLOCKING = ("merge", "rebase", "cherry-pick", "revert", "bisect", "conflict", "detached", "nogit", "locked")
+
+SITUATION_TEXT = {
+    "merge": "Git is in the middle of combining two lines of work (a merge). The panel does not handle this.",
+    "rebase": "Git is in the middle of replaying changes (a rebase). The panel does not handle this.",
+    "cherry-pick": "Git is in the middle of copying a change (a cherry-pick). The panel does not handle this.",
+    "revert": "Git is in the middle of reversing a change (a revert). The panel does not handle this.",
+    "bisect": "Git is in the middle of a search through old versions (a bisect). The panel does not handle this.",
+    "conflict": "Two versions of a file disagree and Git has marked the conflict inside the file. The panel does not handle this.",
+    "detached": "The project is not on any branch (Git calls this a detached HEAD). The panel does not handle this.",
+    "locked": "Another Git program is running in this folder, or one stopped halfway and left its lock behind.",
+    "nogit": "This folder is not a Git project.",
+    "diverged": "Your Mac and GitHub have each recorded changes that the other lacks.",
+    "gone": "This branch is no longer on GitHub. It was probably merged and removed. Use the Branch button to switch to another branch.",
+}
+ASK_CLAUDE = " Nothing has been changed. Press \"Copy report for Claude\" and paste the report into your chat."
+
+
+def explain_remote_error(r):
+    """Turn Git's answer about a failed talk with GitHub into plain words."""
+    t = (r["err"] + "\n" + r["out"]).lower()
+    if r.get("timed_out"):
+        return "GitHub did not answer in time. Check the internet connection and try again."
+    if ("authentication failed" in t or "could not read username" in t or "terminal prompts disabled" in t
+            or "invalid username or token" in t or "could not read password" in t
+            or "password authentication is not supported" in t):
+        return ("GitHub refused the sign-in. The token in your keychain is missing, wrong or expired. "
+                "Make a new token at github.com/settings/tokens (classic, scope repo), then run this once in a terminal: "
+                "git push   and give your user name and the token when asked.")
+    if "permission to" in t and "denied" in t or "error: 403" in t or "requested url returned error: 403" in t:
+        return ("GitHub says this account may not write to the repository. "
+                "The owner has to invite the account as a collaborator, or the token lacks the scope repo.")
+    if "could not resolve host" in t or "failed to connect" in t or "connection timed out" in t \
+            or "network is unreachable" in t or "couldn't connect" in t or "could not connect" in t:
+        return "Could not reach GitHub. Check the internet connection and try again."
+    if "repository not found" in t or "does not appear to be a git repository" in t:
+        return "GitHub does not show this repository to you. It may be private, renamed or removed."
+    if "non-fast-forward" in t or "fetch first" in t or "[rejected]" in t:
+        return "GitHub has changes that your Mac does not have. Press Get latest first, then send again."
+    if "protected branch" in t:
+        return "GitHub refused: this branch is protected and takes changes only through a pull request."
+    first = (r["err"].strip() or r["out"].strip() or "no message").splitlines()[0]
+    return "Git reported a problem the panel does not recognise: " + first
+
+
+class Git:
+    def __init__(self, app):
+        self.app = app
+        self.root = app.root
+        self.last_fetch = {"time": None, "ok": None, "text": "Not checked yet."}
+        self._default = None
+        self._identity = None
+        self._git_dir = None
+
+    def git(self, *args, **kw):
+        timeout = kw.get("timeout", 30)
+        record = kw.get("record")
+        argv = ["git", "-c", "core.quotepath=off", "-c", "color.ui=never", "-c", "core.askPass="] + list(args)
+        shown = "git " + " ".join(shlex.quote(a) for a in args)
+        env = child_env(for_git=True)
+        if kw.get("background"):
+            env["GIT_OPTIONAL_LOCKS"] = "0"
+        r = run(argv, self.root, env=env, timeout=timeout, shown=shown)
+        if record is not None:
+            record.append(r)
+        return r
+
+    # ---- reading -------------------------------------------------------
+
+    def git_dir(self):
+        if self._git_dir is None:
+            r = self.git("rev-parse", "--absolute-git-dir", background=True)
+            self._git_dir = r["out"].strip() if r["code"] == 0 else None
+        return self._git_dir
+
+    def default_branch(self):
+        if self._default:
+            return self._default
+        r = self.git("symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", background=True)
+        name = r["out"].strip()
+        if r["code"] == 0 and name.startswith("origin/"):
+            self._default = name[len("origin/"):]
+            return self._default
+        for cand in ("main", "master"):
+            if self.git("rev-parse", "--verify", "-q", "refs/heads/" + cand, background=True)["code"] == 0:
+                return cand
+        return "main"
+
+    def identity(self, refresh=False):
+        if self._identity is None or refresh:
+            n = self.git("config", "user.name", background=True)["out"].strip()
+            e = self.git("config", "user.email", background=True)["out"].strip()
+            self._identity = {"name": n, "email": e}
+        return self._identity
+
+    def remote_url(self):
+        r = self.git("config", "--get", "remote.origin.url", background=True)
+        return r["out"].strip() if r["code"] == 0 else ""
+
+    def ref_exists(self, ref):
+        return self.git("rev-parse", "--verify", "-q", ref + "^{commit}", background=True)["code"] == 0
+
+    def rev(self, ref):
+        r = self.git("rev-parse", "--verify", "-q", ref + "^{commit}", background=True)
+        return r["out"].strip() if r["code"] == 0 else None
+
+    def branches(self):
+        r = self.git("for-each-ref", "--format=%(refname)%00%(objectname:short)%00%(committerdate:relative)%00%(subject)%00%(objectname)",
+                     "refs/heads", "refs/remotes/origin", background=True)
+        local, remote, remote_sha = [], [], {}
+        for line in r["out"].splitlines():
+            f = line.split("\0")
+            if len(f) < 5:
+                continue
+            ref = f[0]
+            item = {"sha": f[1], "when": f[2], "subject": f[3]}
+            if ref.startswith("refs/heads/"):
+                item["name"] = ref[len("refs/heads/"):]
+                local.append(item)
+            elif ref.startswith("refs/remotes/origin/"):
+                name = ref[len("refs/remotes/origin/"):]
+                if name != "HEAD":
+                    item["name"] = name
+                    remote.append(item)
+                    remote_sha[name] = f[4]
+        names = {b["name"] for b in local}
+        return {"local": local, "remote_only": [b for b in remote if b["name"] not in names],
+                "remote": [b["name"] for b in remote], "remote_sha": remote_sha}
+
+    def commits(self, rng, n=30):
+        r = self.git("log", "-n", str(n), "--format=%h%x00%an%x00%ar%x00%s", rng, background=True)
+        out = []
+        for line in r["out"].splitlines():
+            f = line.split("\0")
+            if len(f) == 4:
+                out.append({"sha": f[0], "author": f[1], "when": f[2], "subject": f[3]})
+        return out
+
+    def status(self):
+        st = {"ok": True, "branch": None, "oid": None, "upstream": None, "ahead": 0, "behind": 0,
+              "gone": False, "files": [], "situation": {"code": "ok", "text": ""}}
+        r = self.git("status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", background=True)
+        if r["code"] != 0:
+            st["ok"] = False
+            st["situation"] = {"code": "nogit", "text": SITUATION_TEXT["nogit"] + " " + r["err"].strip()[:300]}
+            return st
+        parts = r["out"].split("\0")
+        i, have_ab, conflict = 0, False, False
+        while i < len(parts):
+            p = parts[i]
+            i += 1
+            if not p:
+                continue
+            if p.startswith("# "):
+                f = p.split(" ")
+                if f[1] == "branch.oid":
+                    st["oid"] = f[2]
+                elif f[1] == "branch.head":
+                    st["branch"] = None if f[2] == "(detached)" else f[2]
+                elif f[1] == "branch.upstream":
+                    st["upstream"] = f[2]
+                elif f[1] == "branch.ab":
+                    st["ahead"], st["behind"], have_ab = int(f[2][1:]), int(f[3][1:]), True
+                continue
+            tag = p[0]
+            if tag == "1":
+                f = p.split(" ", 8)
+                self._add_file(st, f[8], f[1])
+            elif tag == "2":
+                f = p.split(" ", 9)
+                orig = parts[i] if i < len(parts) else ""
+                i += 1
+                self._add_file(st, f[9], f[1], orig)
+            elif tag == "u":
+                f = p.split(" ", 10)
+                conflict = True
+                st["files"].append({"path": f[10], "kind": "conflict"})
+            elif tag == "?":
+                self._add_file(st, p[2:], "??")
+        st["default"] = self.default_branch()
+        st["on_default"] = st["branch"] is not None and st["branch"] == st["default"]
+        if st["upstream"] and not have_ab:
+            st["gone"] = True
+        if st["branch"] and not st["upstream"] and self.ref_exists("refs/remotes/origin/" + st["branch"]):
+            # Same name exists on GitHub but Git was not told to follow it: compare by hand.
+            up = "origin/" + st["branch"]
+            c = self.git("rev-list", "--left-right", "--count", "HEAD..." + up, background=True)
+            f = c["out"].split()
+            if c["code"] == 0 and len(f) == 2:
+                st["upstream"], st["ahead"], st["behind"] = up, int(f[0]), int(f[1])
+        # Situations in which the panel refuses to act.
+        code = "ok"
+        gd = self.git_dir()
+        if gd:
+            for name, what in (("MERGE_HEAD", "merge"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase"),
+                               ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"), ("BISECT_LOG", "bisect")):
+                if os.path.exists(os.path.join(gd, name)):
+                    code = what
+                    break
+            lock = os.path.join(gd, "index.lock")
+            try:
+                if code == "ok" and os.path.exists(lock) and time.time() - os.path.getmtime(lock) > 15:
+                    code = "locked"
+            except OSError:
+                pass
+        if code == "ok" and conflict:
+            code = "conflict"
+        if code == "ok" and st["branch"] is None:
+            code = "detached"
+        if code == "ok" and st["gone"]:
+            code = "gone"
+        if code == "ok" and st["ahead"] > 0 and st["behind"] > 0:
+            code = "diverged"
+        if code != "ok":
+            st["situation"] = {"code": code, "text": SITUATION_TEXT[code]}
+        return st
+
+    @staticmethod
+    def _add_file(st, path, xy, orig=None):
+        base = os.path.basename(path)
+        if base == ".DS_Store" or base.startswith(".panel-save-"):
+            return
+        if xy == "??" or "A" in xy:
+            kind = "new"
+        elif "D" in xy:
+            kind = "deleted"
+        elif "R" in xy or "C" in xy:
+            kind = "renamed"
+        else:
+            kind = "edited"
+        item = {"path": path, "kind": kind}
+        if orig:
+            item["orig"] = orig
+        st["files"].append(item)
+
+    def tracked_files(self):
+        r = self.git("ls-files", "-z", "-co", "--exclude-standard", background=True)
+        return [p for p in r["out"].split("\0") if p]
+
+    def diff(self, path=None):
+        args = ["diff", "--no-ext-diff", "HEAD", "--"]
+        if path:
+            args.append(path)
+        r = self.git(*args, background=True)
+        text = r["out"]
+        st = self.status()
+        for f in st["files"]:
+            if f["kind"] == "new" and (path is None or f["path"] == path):
+                full = os.path.join(self.root, f["path"])
+                try:
+                    with open(full, "rb") as fh:
+                        body = fh.read(200000).decode("utf-8", "replace")
+                except OSError:
+                    body = ""
+                if not any(line.startswith("+++ b/" + f["path"]) for line in text.splitlines()):
+                    text += "\nnew file: %s\n" % f["path"] + "".join("+" + l + "\n" for l in body.split("\n"))
+        return text[:300000]
+
+    # ---- actions (each appends the commands it ran to `rec`) -----------
+
+    def fetch(self, rec, background=False):
+        if not self.remote_url():
+            self.last_fetch = {"time": time.time(), "ok": False,
+                               "text": "This project has no GitHub address (no remote named origin)."}
+            return self.last_fetch
+        r = self.git("fetch", "--prune", "origin", record=rec, timeout=90, background=background)
+        ok = r["code"] == 0
+        self.last_fetch = {"time": time.time(), "ok": ok, "text": "" if ok else explain_remote_error(r)}
+        return self.last_fetch
+
+    def get_latest(self, rec):
+        st = self.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": st["situation"]["text"] + ASK_CLAUDE}
+        before = set(self.branches()["remote"])
+        f = self.fetch(rec)
+        if not f["ok"]:
+            return {"ok": False, "summary": f["text"]}
+        new_br = sorted(set(self.branches()["remote"]) - before)
+        extra = (" New on GitHub: branch " + ", ".join(new_br) + ".") if new_br else ""
+        st = self.status()
+        if st["gone"]:
+            return {"ok": False, "summary": SITUATION_TEXT["gone"] + extra}
+        if not st["upstream"]:
+            return {"ok": True, "summary": "This branch exists only on your Mac so far, so there is nothing to bring." + extra}
+        if st["behind"] == 0:
+            return {"ok": True, "summary": "Nothing new on GitHub for this branch." + extra}
+        if st["ahead"] > 0:
+            return {"ok": False, "offer": "replay", "summary":
+                    "Not brought yet: your Mac has %d recorded change(s) that GitHub lacks, and GitHub has %d that your Mac lacks. "
+                    "The panel can put yours after GitHub's, if the two sides did not change the same lines."
+                    % (st["ahead"], st["behind"])}
+        incoming = self.commits("HEAD.." + st["upstream"])
+        r = self.git("merge", "--ff-only", st["upstream"], record=rec, timeout=60)
+        if r["code"] != 0:
+            if "would be overwritten" in r["err"]:
+                files = [l.strip() for l in r["err"].splitlines() if l.startswith("\t")]
+                return {"ok": False, "summary":
+                        "GitHub has %d new change(s), but they touch %s, which you have changed on your Mac (%s). "
+                        "Record or undo your own change first, then press Get latest again. Nothing has been changed."
+                        % (st["behind"], "a file" if len(files) == 1 else "files", ", ".join(files) or "see below")}
+            return {"ok": False, "summary": "Git could not bring the changes: "
+                    + (r["err"].strip() or r["out"].strip()).splitlines()[0] + ASK_CLAUDE}
+        return {"ok": True, "summary": "Brought %d change(s) from GitHub to your Mac.%s" % (len(incoming), extra),
+                "detail": {"commits": incoming}, "files_changed": True}
+
+    def replay(self, rec):
+        """Both sides changed: put my unsent recorded changes after GitHub's (git rebase).
+
+        If the two sides changed the same lines Git cannot do it; the attempt is then
+        withdrawn and everything is left exactly as it was.
+        """
+        st = self.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": st["situation"]["text"] + ASK_CLAUDE}
+        if not (st["upstream"] and st["ahead"] > 0 and st["behind"] > 0):
+            return {"ok": False, "summary": "Nothing to do: your Mac and GitHub have not both changed."}
+        edited = [f["path"] for f in st["files"] if f["kind"] != "new"]
+        if edited:
+            return {"ok": False, "summary": "Not done: you have changes that are not recorded yet (%s). "
+                    "Record or undo them first. Nothing has been changed." % ", ".join(edited)}
+        orig = self.rev("HEAD")
+        mine, theirs = st["ahead"], st["behind"]
+        r = self.git("rebase", st["upstream"], record=rec, timeout=180)
+        if r["code"] == 0:
+            return {"ok": True, "files_changed": True, "summary":
+                    "Done: your %d recorded change(s) now come after GitHub's %d. Nothing was lost. "
+                    "Press Send to GitHub when you are ready." % (mine, theirs)}
+        text = r["out"] + "\n" + r["err"]
+        files = sorted(set(re.findall(r"Merge conflict in (.+)", text)))
+        gd = self.git_dir()
+        if gd and (os.path.exists(os.path.join(gd, "rebase-merge")) or os.path.exists(os.path.join(gd, "rebase-apply"))):
+            self.git("rebase", "--abort", record=rec, timeout=60)
+        after = self.status()
+        if self.rev("HEAD") == orig and after["situation"]["code"] == "diverged":
+            why = ("both sides changed the same place in " + ", ".join(files)) if files else \
+                (r["err"].strip() or r["out"].strip() or "no reason given").splitlines()[0]
+            return {"ok": False, "summary": "Git could not do it by itself: %s. The attempt was withdrawn and everything is "
+                    "as it was before.%s" % (why, ASK_CLAUDE.replace(" Nothing has been changed.", ""))}
+        return {"ok": False, "summary": "The attempt failed and could not be withdrawn cleanly." + ASK_CLAUDE.replace(" Nothing has been changed.", "")}
+
+    def check_branch_name(self, name):
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,80}$", name or ""):
+            return "Use letters, digits, hyphens, dots or slashes, starting with a letter or digit."
+        if self.git("check-ref-format", "--branch", name)["code"] != 0:
+            return "Git does not accept this as a branch name."
+        b = self.branches()
+        if name in [x["name"] for x in b["local"]] or name in b["remote"]:
+            return "A branch with this name already exists."
+        return None
+
+    def suggest_branch(self, b=None):
+        who = re.sub(r"[^a-z0-9]+", "-", (self.identity()["name"].split() or ["work"])[0].lower()).strip("-") or "work"
+        base = "%s-%s" % (who, time.strftime("%Y-%m-%d"))
+        b = b or self.branches()
+        taken = {x["name"] for x in b["local"]} | set(b["remote"])
+        name, k = base, 2
+        while name in taken:
+            name, k = "%s-%d" % (base, k), k + 1
+        return name
+
+    def new_branch(self, rec, name):
+        st = self.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": st["situation"]["text"] + ASK_CLAUDE}
+        bad = self.check_branch_name(name)
+        if bad:
+            return {"ok": False, "summary": "The branch was not made. " + bad}
+        r = self.git("checkout", "-b", name, record=rec)
+        if r["code"] != 0:
+            return {"ok": False, "summary": "Git could not make the branch: " + r["err"].strip().splitlines()[0]}
+        return {"ok": True, "summary": "Now on the new branch %s. It exists only on your Mac until you send it." % name}
+
+    def switch(self, rec, name):
+        st = self.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": st["situation"]["text"] + ASK_CLAUDE}
+        b = self.branches()
+        if name in [x["name"] for x in b["local"]]:
+            r = self.git("checkout", name, "--", record=rec)
+        elif name in b["remote"]:
+            r = self.git("checkout", "-b", name, "--track", "origin/" + name, record=rec)
+        else:
+            return {"ok": False, "summary": "There is no branch named %s." % name}
+        if r["code"] != 0:
+            if "would be overwritten" in r["err"]:
+                files = [l.strip() for l in r["err"].splitlines() if l.startswith("\t")]
+                return {"ok": False, "summary":
+                        "Not switched: you have changed %s, and the other branch holds a different version. "
+                        "Record or undo your change first. Nothing has been changed." % (", ".join(files) or "a file")}
+            return {"ok": False, "summary": "Git could not switch: " + r["err"].strip().splitlines()[0]}
+        return {"ok": True, "summary": "Now on branch %s." % name, "files_changed": True}
+
+    def record(self, rec, paths, message, new_branch=None):
+        message = (message or "").strip()
+        st = self.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": st["situation"]["text"] + ASK_CLAUDE}
+        known = {}
+        for f in st["files"]:
+            known[f["path"]] = f
+        chosen = [p for p in (paths or []) if p in known]
+        if not chosen:
+            return {"ok": False, "summary": "Nothing was recorded: no changed file was selected."}
+        if not message:
+            return {"ok": False, "summary": "Nothing was recorded: the message is empty. Say in a few words what you changed."}
+        if len(message) > 2000:
+            return {"ok": False, "summary": "Nothing was recorded: the message is too long."}
+        ident = self.identity(refresh=True)
+        if not ident["name"] or not ident["email"]:
+            return {"ok": False, "summary":
+                    "Nothing was recorded: Git does not know your name and address yet. Run these two lines once in a terminal, "
+                    "with your own name and address: git config --global user.name \"Your Name\"   and   "
+                    "git config --global user.email \"your-address\""}
+        if st["on_default"] and not new_branch:
+            return {"ok": False, "summary":
+                    "Nothing was recorded: you are on %s, which changes only through a pull request. "
+                    "Give a name for a new branch in the Record box." % st["default"]}
+        if new_branch:
+            bad = self.check_branch_name(new_branch)
+            if bad:
+                return {"ok": False, "summary": "Nothing was recorded. " + bad}
+            r = self.git("checkout", "-b", new_branch, record=rec)
+            if r["code"] != 0:
+                return {"ok": False, "summary": "Nothing was recorded: Git could not make the branch: "
+                        + r["err"].strip().splitlines()[0]}
+        allp = []
+        for p in chosen:
+            allp.append(p)
+            if known[p].get("orig"):
+                allp.append(known[p]["orig"])
+        r = self.git("add", "-A", "--", *allp, record=rec)
+        if r["code"] != 0:
+            return {"ok": False, "summary": "Nothing was recorded: " + (r["err"].strip().splitlines() or ["git add failed"])[0]}
+        r = self.git("commit", "-m", message, "--", *allp, record=rec, timeout=60)
+        if r["code"] != 0:
+            return {"ok": False, "summary": "Nothing was recorded: "
+                    + ((r["err"].strip() or r["out"].strip()).splitlines() or ["git commit failed"])[0]}
+        where = (" on the new branch %s" % new_branch) if new_branch else ""
+        return {"ok": True, "summary": "Recorded%s: \"%s\" (%d file%s). It is on your Mac only, until you press Send to GitHub."
+                % (where, message.splitlines()[0][:80], len(chosen), "" if len(chosen) == 1 else "s")}
+
+    def send(self, rec):
+        st = self.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": st["situation"]["text"] + ASK_CLAUDE}
+        if st["situation"]["code"] == "diverged":
+            return {"ok": False, "summary": "Not sent: GitHub has changes that your Mac does not have. Press Get latest first."}
+        if st["on_default"]:
+            return {"ok": False, "summary":
+                    "Not sent: you are on %s, which changes only through a pull request. "
+                    "Use the Branch button to start a new branch, then send that." % st["default"]}
+        on_github = self.ref_exists("refs/remotes/origin/" + st["branch"])
+        if on_github and st["upstream"] and st["ahead"] == 0:
+            return {"ok": True, "summary": "Nothing to send: GitHub already has everything that is recorded on your Mac."
+                    + (" Your edited files are not recorded yet." if st["files"] else "")}
+        n = st["ahead"] if on_github else len(self.commits("origin/%s..HEAD" % st["default"], n=200))
+        r = self.git("push", "-u", "origin", st["branch"], record=rec, timeout=120)
+        if r["code"] != 0:
+            return {"ok": False, "summary": "Not sent. " + explain_remote_error(r)}
+        what = ("Sent %d recorded change%s to GitHub." % (n, "" if n == 1 else "s")) if on_github else \
+            "Sent the new branch %s to GitHub (%d recorded change%s)." % (st["branch"], n, "" if n == 1 else "s")
+        return {"ok": True, "summary": what + " GitHub now rebuilds the project; the result appears in the panel.",
+                "pushed": True}
+
+    def undo(self, rec, paths):
+        st = self.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": st["situation"]["text"] + ASK_CLAUDE}
+        known = {f["path"]: f for f in st["files"]}
+        back = [p for p in (paths or []) if p in known and known[p]["kind"] in ("edited", "deleted")]
+        left = [p for p in (paths or []) if p in known and known[p]["kind"] not in ("edited", "deleted")]
+        if not back:
+            return {"ok": False, "summary": "Nothing was put back." + (" New files are left alone: " + ", ".join(left) + "." if left else "")}
+        r = self.git("checkout", "HEAD", "--", *back, record=rec)
+        if r["code"] != 0:
+            return {"ok": False, "summary": "Git could not put the files back: " + r["err"].strip().splitlines()[0]}
+        msg = "Put back %d file%s as last recorded: %s." % (len(back), "" if len(back) == 1 else "s", ", ".join(back))
+        if left:
+            msg += " New files are left alone: " + ", ".join(left) + "."
+        return {"ok": True, "summary": msg, "files_changed": True}
+
+
+# --------------------------------------------------------------------------
+# Lean: a client for Lean's own language server (`lake serve`)
+# --------------------------------------------------------------------------
+
+class LeanError(Exception):
+    pass
+
+
+class LeanClient:
+    def __init__(self, root, env):
+        self.root = root
+        self.proc = subprocess.Popen(["lake", "serve", "--"], cwd=root, env=env, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.wlock = threading.Lock()
+        self.pending = {}
+        self.next_id = 0
+        self.diags = {}
+        self.progress = {}
+        self.dead = False
+        self.stderr_tail = collections.deque(maxlen=60)
+        threading.Thread(target=self._read_out, daemon=True).start()
+        threading.Thread(target=self._read_err, daemon=True).start()
+
+    def initialize(self, timeout=1800):
+        r = self.request("initialize", {"processId": os.getpid(), "rootUri": "file://" + self.root,
+                                        "capabilities": {}}, timeout=timeout)
+        self.notify("initialized", {})
+        return r
+
+    def alive(self):
+        return not self.dead and self.proc.poll() is None
+
+    def diags_for(self, uri):
+        hit = self.diags.get(uri)
+        if hit is None:
+            want = unquote(uri).lower()
+            for k, v in list(self.diags.items()):
+                if k and unquote(k).lower() == want:
+                    return v
+            return (None, [])
+        return hit
+
+    def progress_for(self, uri):
+        hit = self.progress.get(uri)
+        if hit is None:
+            want = unquote(uri).lower()
+            for k, v in list(self.progress.items()):
+                if k and unquote(k).lower() == want:
+                    return v
+            return []
+        return hit
+
+    def _read_err(self):
+        try:
+            for line in self.proc.stderr:
+                self.stderr_tail.append(line.decode("utf-8", "replace").rstrip())
+        except (OSError, ValueError):
+            pass
+
+    def _read_out(self):
+        out = self.proc.stdout
+        try:
+            while True:
+                length = None
+                while True:
+                    line = out.readline()
+                    if not line:
+                        raise EOFError
+                    line = line.strip()
+                    if not line:
+                        break
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":")[1])
+                if length is None:
+                    continue
+                body = out.read(length)
+                if len(body) < length:
+                    raise EOFError
+                self._dispatch(json.loads(body.decode("utf-8")))
+        except (EOFError, OSError, ValueError):
+            pass
+        self.dead = True
+        for ev, box in list(self.pending.values()):
+            box["error"] = {"message": "Lean's server stopped"}
+            ev.set()
+
+    def _dispatch(self, msg):
+        if "method" in msg and "id" in msg:
+            self._send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+        elif "method" in msg:
+            m, p = msg["method"], msg.get("params") or {}
+            if m == "textDocument/publishDiagnostics":
+                self.diags[p.get("uri")] = (p.get("version"), p.get("diagnostics") or [])
+            elif m == "$/lean/fileProgress":
+                self.progress[(p.get("textDocument") or {}).get("uri")] = p.get("processing") or []
+        elif "id" in msg:
+            ent = self.pending.pop(msg["id"], None)
+            if ent:
+                ev, box = ent
+                if msg.get("error") is not None:
+                    box["error"] = msg["error"]
+                else:
+                    box["result"] = msg.get("result")
+                ev.set()
+
+    def _send(self, obj):
+        data = json.dumps(obj).encode("utf-8")
+        with self.wlock:
+            try:
+                self.proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+                self.proc.stdin.flush()
+            except (OSError, ValueError):
+                self.dead = True
+                raise LeanError("Lean's server stopped")
+
+    def notify(self, method, params):
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def request(self, method, params, timeout=30):
+        if self.dead:
+            raise LeanError("Lean's server stopped")
+        with self.wlock:
+            self.next_id += 1
+            rid = self.next_id
+        ev, box = threading.Event(), {}
+        self.pending[rid] = (ev, box)
+        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        if not ev.wait(timeout):
+            self.pending.pop(rid, None)
+            raise TimeoutError(method)
+        if "error" in box:
+            raise LeanError(str((box["error"] or {}).get("message", box["error"])))
+        return box.get("result")
+
+    def close(self):
+        try:
+            if self.alive():
+                self.request("shutdown", None, timeout=3)
+                self.notify("exit", None)
+        except Exception:
+            pass
+        for _ in range(10):
+            if self.proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        if self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        self.dead = True
+        for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass
+
+
+DECL_KW = "theorem|lemma|def|abbrev|axiom|structure|class|inductive|instance|opaque|example"
+KIND_WORD = {"theorem": "theorem", "lemma": "theorem", "def": "definition", "abbrev": "definition",
+             "opaque": "definition", "axiom": "axiom", "structure": "structure", "class": "structure",
+             "inductive": "structure", "instance": "instance"}
+
+
+def declarations(symbols, text):
+    """Flatten Lean's outline of a file into a list of named results with full names."""
+    lines = text.split("\n")
+    out = []
+
+    def between(a, b):
+        if a["line"] >= len(lines):
+            return ""
+        if a["line"] == b["line"]:
+            s = lines[a["line"]]
+            return s[utf16_to_index(s, a["character"]):utf16_to_index(s, b["character"])]
+        s = lines[a["line"]]
+        chunk = [s[utf16_to_index(s, a["character"]):]] + lines[a["line"] + 1:b["line"]]
+        if b["line"] < len(lines):
+            e = lines[b["line"]]
+            chunk.append(e[:utf16_to_index(e, b["character"])])
+        return "\n".join(chunk)
+
+    def walk(syms, ns):
+        for s in syms or []:
+            r = s.get("range") or {}
+            sel = s.get("selectionRange") or r
+            name = s.get("name") or ""
+            if "start" not in r:
+                continue
+            if s.get("kind") == 3:
+                first = lines[r["start"]["line"]] if r["start"]["line"] < len(lines) else ""
+                first = first[utf16_to_index(first, r["start"]["character"]):]
+                m = re.match(r"\s*(?:(?:public|private|protected|noncomputable|meta|scoped|local)\s+)*namespace\s+(\S+)", first)
+                walk(s.get("children"), ns + [m.group(1)] if m else ns)
+                continue
+            head = between(r["start"], sel["start"])
+            head = re.sub(r"/-.*?-/", " ", head, flags=re.S)
+            head = re.sub(r"--[^\n]*", " ", head)
+            kws = re.findall(r"(?<![\w.])(%s)(?![\w.'])" % DECL_KW, head)
+            kw = kws[-1] if kws else None
+            printable = bool(re.match(r"^[^\s:()\[\]{},]+$", name)) and name != "example" and kw != "example" and kw is not None
+            if not printable:
+                continue
+            full = name[len("_root_."):] if name.startswith("_root_.") else ".".join(ns + [name])
+            end_line = min((r.get("end") or r["start"])["line"], len(lines) - 1)
+            out.append({"name": name, "full": full, "kw": kw, "kind": KIND_WORD.get(kw, kw),
+                        "line": sel["start"]["line"], "start": r["start"]["line"], "end": end_line})
+            walk(s.get("children"), ns)
+
+    walk(symbols, [])
+    return out
+
+
+class Lean:
+    """Keeps one file open in Lean's server and answers questions about it."""
+
+    def __init__(self, app):
+        self.app = app
+        self.root = app.root
+        self.lock = threading.RLock()
+        self.client = None
+        self.starting = None
+        self.pending_client = None
+        self.state = "stopped"
+        self.detail = ""
+        self.doc = None
+        self.failed_at = 0
+        self.sig = self._signature()
+
+    def _signature(self):
+        h = hashlib.sha1()
+        for name in ("lean-toolchain", "lakefile.toml", "lakefile.lean", "lake-manifest.json"):
+            try:
+                with open(os.path.join(self.root, name), "rb") as f:
+                    h.update(name.encode() + b"\0" + f.read() + b"\0")
+            except OSError:
+                pass
+        return h.hexdigest()
+
+    def status(self):
+        c = self.client or self.pending_client
+        return {"status": self.state, "detail": self.detail,
+                "stderr": redact("\n".join(list(c.stderr_tail)[-8:])) if c else ""}
+
+    def ensure(self):
+        """Start Lean's server in the background if it is not running.  True when ready."""
+        with self.lock:
+            if self.client is not None and self.client.alive():
+                return True
+            if self.starting is not None and self.starting.is_alive():
+                return False
+            if self.state == "failed" and time.time() - self.failed_at < 20:
+                return False
+            if self.client is not None:
+                self.client.close()
+            self.client, self.doc = None, None
+            self.state, self.detail = "starting", ""
+            self.starting = threading.Thread(target=self._start, daemon=True)
+            self.starting.start()
+            return False
+
+    def _start(self):
+        try:
+            c = LeanClient(self.root, child_env())
+        except OSError as e:
+            with self.lock:
+                self.state, self.failed_at = "failed", time.time()
+                self.detail = ("Lean's program lake could not be started (%s). Lean is normally installed by the "
+                               "Lean extension of VS Code, into the folder .elan in your home folder." % e)
+            return
+        self.pending_client = c
+        try:
+            c.initialize()
+        except Exception as e:
+            with self.lock:
+                self.state, self.failed_at = "failed", time.time()
+                self.detail = "Lean's server did not start: %s. %s" % (e, " ".join(list(c.stderr_tail)[-3:]))
+                self.pending_client = None
+            c.close()
+            return
+        with self.lock:
+            self.client, self.pending_client = c, None
+            self.state, self.detail = "ready", ""
+            self.sig = self._signature()
+
+    def stop(self):
+        with self.lock:
+            for c in (self.client, self.pending_client):
+                if c is not None:
+                    c.close()
+            self.client, self.pending_client, self.doc = None, None, None
+            self.state, self.detail, self.failed_at = "stopped", "", 0
+
+    def restart_if_project_changed(self):
+        if self._signature() != self.sig:
+            self.stop()
+            self.sig = self._signature()
+            return True
+        return False
+
+    def _mathlib_missing(self):
+        info = self.app.project_info()
+        return info["mathlib"] and not info["mathlib_built"]
+
+    @staticmethod
+    def _full_text(doc):
+        base = doc["text"] if doc["text"].endswith("\n") else doc["text"] + "\n"
+        doc["nbase"] = base.count("\n")
+        if not doc["names"]:
+            return base
+        return base + "\n" + "".join("#print axioms %s\n" % n for n in doc["names"])
+
+    def _push(self, doc):
+        """Send the document (the user's text plus the hidden lines that ask for axioms) to Lean."""
+        c = self.client
+        doc["lv"] += 1
+        full = self._full_text(doc)
+        if not doc["opened"]:
+            params = {"textDocument": {"uri": doc["uri"], "languageId": "lean4", "version": doc["lv"], "text": full},
+                      "dependencyBuildMode": "never" if self._mathlib_missing() else "once"}
+            c.notify("textDocument/didOpen", params)
+            doc["opened"] = True
+        else:
+            c.notify("textDocument/didChange", {"textDocument": {"uri": doc["uri"], "version": doc["lv"]},
+                                                "contentChanges": [{"text": full}]})
+
+    def close_doc(self):
+        with self.lock:
+            d, c = self.doc, self.client
+            self.doc = None
+            if d and d["opened"] and c is not None and c.alive():
+                try:
+                    c.notify("textDocument/didClose", {"textDocument": {"uri": d["uri"]}})
+                except LeanError:
+                    pass
+
+    def check(self, path, text, pv, line, wait):
+        """Bring Lean up to date with `text` (if given) and report messages, results and goals."""
+        base = {"version": pv, "done": False, "lean": None}
+        if not self.ensure():
+            base["lean"] = self.status()
+            return base
+        deadline = time.time() + max(0.2, min(wait, 25))
+        try:
+            with self.lock:
+                c = self.client
+                d = self.doc
+                if d is None or d["path"] != path:
+                    if text is None:
+                        base.update(need_text=True, lean=self.status())
+                        return base
+                    self.close_doc()
+                    d = {"path": path, "uri": "file://" + quote(os.path.join(self.root, path)), "text": text, "pv": pv,
+                         "lv": 0, "names": [], "decls": [], "opened": False, "nbase": 0}
+                    self.doc = d
+                    self._push(d)
+                elif text is not None and (text != d["text"] or pv != d["pv"]):
+                    changed = text != d["text"]
+                    d["text"], d["pv"] = text, pv
+                    if changed:
+                        self._push(d)
+                elif pv != d["pv"]:
+                    base.update(need_text=True, lean=self.status())
+                    return base
+            for _ in range(3):
+                with self.lock:
+                    if self.doc is not d or d["pv"] != pv:
+                        base.update(stale=True, lean=self.status())
+                        return base
+                    lv = d["lv"]
+                try:
+                    c.request("textDocument/waitForDiagnostics", {"uri": d["uri"], "version": lv},
+                              timeout=max(0.2, deadline - time.time()))
+                except TimeoutError:
+                    base.update(lean=self.status(), checking=self._progress(c, d),
+                                messages=self._messages(c, d)[0])
+                    return base
+                syms = c.request("textDocument/documentSymbol", {"textDocument": {"uri": d["uri"]}}, timeout=20)
+                with self.lock:
+                    if self.doc is not d or d["lv"] != lv:
+                        continue
+                    decls = declarations(syms or [], d["text"])
+                    names = [x["full"] for x in decls]
+                    d["decls"] = decls
+                    if names != d["names"]:
+                        d["names"] = names
+                        self._push(d)
+                        continue
+                break
+            else:
+                base.update(lean=self.status(), checking=self._progress(c, d), messages=self._messages(c, d)[0])
+                return base
+            messages, suffix = self._messages(c, d)
+            base.update(done=True, lean=self.status(), messages=messages,
+                        results=self._results(d, messages, suffix),
+                        goals=self._goals(c, d, line) if line is not None else None)
+            return base
+        except TimeoutError:
+            base["lean"] = self.status()
+            return base
+        except LeanError as e:
+            with self.lock:
+                if self.client is c and not c.alive():
+                    self.state, self.detail = "stopped", "Lean's server stopped: %s" % e
+                    base["error"] = str(e)
+            base["lean"] = self.status()
+            return base
+
+    @staticmethod
+    def _progress(c, d):
+        rngs = c.progress_for(d["uri"])
+        if rngs:
+            return {"line": min(r["range"]["start"]["line"] for r in rngs) + 1}
+        return {"line": None}
+
+    @staticmethod
+    def _messages(c, d):
+        ver, diags = c.diags_for(d["uri"])
+        nbase = d["nbase"]
+        ulines = d["text"].split("\n")
+        last_text = max([i for i, l in enumerate(ulines) if l.strip()] or [0])
+        user, suffix = [], {}
+        for g in diags:
+            rng = g.get("range") or {}
+            s, e = rng.get("start") or {}, rng.get("end") or {}
+            sl = s.get("line", 0)
+            text = g.get("message") or ""
+            if sl > nbase:
+                suffix[sl - nbase - 1] = text
+                continue
+            if "unexpected token '#print'" in text and sl >= last_text and d["names"]:
+                text = text.replace("unexpected token '#print'", "unexpected end of the file")
+            el, ec = e.get("line", sl), e.get("character", 0)
+            if el > nbase:
+                el, ec = nbase, 0
+            user.append({"line": sl, "col": s.get("character", 0), "endLine": el, "endCol": ec,
+                         "severity": g.get("severity", 1), "text": text[:6000]})
+        user.sort(key=lambda m: (m["line"], m["col"]))
+        return user, suffix
+
+    @staticmethod
+    def _results(d, messages, suffix):
+        out, tainted = [], []
+        lines = d["text"].split("\n")
+        for k, decl in enumerate(d["decls"]):
+            mine = [m for m in messages if decl["start"] <= m["line"] <= decl["end"]]
+            has_error = any(m["severity"] == 1 for m in mine)
+            has_sorry = any(m["severity"] == 2 and re.search(r"declaration uses .?sorry", m["text"]) for m in mine)
+            axioms, known = None, False
+            ans = " ".join((suffix.get(k) or "").split())
+            m = re.match(r"^'.*' depends on axioms: \[(.*)\]$", ans)
+            if m:
+                axioms, known = [a.strip() for a in m.group(1).split(",") if a.strip()], True
+            elif re.match(r"^'.*' does not depend on any axioms$", ans):
+                axioms, known = [], True
+            extra = [a for a in (axioms or []) if a not in STANDARD_AXIOMS and a != "sorryAx"]
+            item = {"name": decl["full"], "short": decl["name"], "kind": decl["kind"], "line": decl["line"],
+                    "axioms": axioms, "uses": []}
+            body = "\n".join(lines[decl["start"]:decl["end"] + 1])
+            if has_error:
+                item["status"] = "error"
+            elif has_sorry:
+                item["status"] = "open"
+            elif decl["kw"] == "axiom":
+                item["status"] = "axiom"
+            elif known and "sorryAx" in axioms:
+                item["status"] = "rests"
+                item["uses"] = [t for t in tainted
+                                if re.search(r"(?<![\w.'!?])%s(?![\w'!?])" % re.escape(t), body)]
+            elif known and extra:
+                own = [a for a in extra if a != decl["full"] and not a.endswith("." + decl["name"])]
+                item["status"] = "axioms" if own else "proved"
+                item["extra"] = own
+            elif known:
+                item["status"] = "proved"
+            else:
+                item["status"] = "unknown"
+            if item["status"] in ("error", "open", "rests"):
+                tainted.append(decl["name"])
+            out.append(item)
+        return out
+
+    def _probe(self, c, d, line, col):
+        """Lean's tactic state at a place (a list of goals, or None) and the type it expects there."""
+        pos = {"textDocument": {"uri": d["uri"]}, "position": {"line": line, "character": col}}
+        g = c.request("$/lean/plainGoal", pos, timeout=20)
+        tactic = None if g is None else (g.get("goals") or [])
+        term = None
+        if not tactic:
+            t = c.request("$/lean/plainTermGoal", pos, timeout=20)
+            term = (t or {}).get("goal") or None
+        return tactic, term
+
+    def _goals(self, c, d, line):
+        """What to show for one line: usually the state before it and the state after it.
+
+        Lean answers by cursor position.  At the start of a line's text it gives the state
+        before the line acts, at the end the state after.  Lines that prove something after
+        `:=` (the steps of a calc chain, or `theorem ... := by`) are asked there instead.
+        """
+        lines = d["text"].split("\n")
+        if line < 0 or line >= len(lines):
+            return None
+        s = lines[line]
+        body = s.strip()
+        indent = len(s) - len(s.lstrip())
+        tac0, term0 = self._probe(c, d, line, indent)
+        blocks = []
+        assign = s.find(":=")
+        after_assign = None
+        if assign >= 0:
+            k = assign + 2
+            while k < len(s) and s[k] == " ":
+                k += 1
+            after_assign = utf16_len(s[:min(k, len(s))])
+
+        def tactic_block(title, goals):
+            return {"title": title, "kind": "tactic", "goals": goals}
+
+        def term_block(title, goal):
+            return {"title": title, "kind": "term", "goals": [goal]}
+
+        # After `:=` Lean can only say what it expects at the first symbol of the proof, which
+        # may be a part of the proof and not the whole.  Showing that as "the claim" would mislead.
+        formula_note = {"title": "At this line", "kind": "note", "goals": [],
+                        "text": "The proof after := on this line is a single formula, not a sequence of steps, "
+                                "so there is no state before and after it to show. Lean's messages say whether it is accepted."}
+
+        if re.match(r"calc\b", body) and tac0:
+            blocks.append(tactic_block("The whole chain has to show", tac0))
+            if after_assign is not None:
+                tac1, term1 = self._probe(c, d, line, after_assign)
+                if tac1:
+                    blocks.append(tactic_block("The first step has to show", tac1))
+        elif tac0:
+            tac_end, term_end = self._probe(c, d, line, utf16_len(s))
+            if tac_end is not None and tac_end == tac0:
+                blocks.append(tactic_block("Before and after this line (the line changes nothing)", tac0))
+            else:
+                blocks.append(tactic_block("Before this line", tac0))
+                if tac_end is not None:
+                    blocks.append(tactic_block("After this line", tac_end))
+                elif term_end:
+                    blocks.append(term_block("After this line", term_end))
+        elif after_assign is not None and body:
+            tac1, term1 = self._probe(c, d, line, after_assign)
+            if tac1:
+                blocks.append(tactic_block("To be shown after := on this line", tac1))
+                tac_end, _ = self._probe(c, d, line, utf16_len(s))
+                if tac_end is not None and tac_end != tac1:
+                    blocks.append(tactic_block("After this line", tac_end))
+            elif term1:
+                blocks.append(formula_note)
+            elif tac0 is not None:
+                blocks.append(tactic_block("At this line", []))
+        elif tac0 is not None:
+            blocks.append(tactic_block("At this line", []))
+        elif term0 and body:
+            blocks.append(term_block("Lean expects, at the first symbol of this line", term0))
+        return {"line": line, "blocks": blocks}
+
+
+# --------------------------------------------------------------------------
+# GitHub: read-only, public information, fetched with curl
+# --------------------------------------------------------------------------
+
+class GitHub:
+    def __init__(self, app):
+        self.app = app
+        self.api = os.environ.get("PANEL_GITHUB_API", "https://api.github.com").rstrip("/")
+        self.cache = {}
+        self.lock = threading.Lock()
+        self.data = {"repo": None, "url": None, "checked": None, "error": "Not checked yet.", "prs": [], "runs": []}
+
+    def repo(self):
+        url = self.app.git.remote_url()
+        m = re.search(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url)
+        return (m.group(1), m.group(2)) if m else None
+
+    def _get(self, path):
+        url = self.api + path
+        etag, cached = self.cache.get(url, (None, None))
+        with tempfile.TemporaryDirectory(prefix="lean-panel-") as tmp:
+            hdr, body = os.path.join(tmp, "h"), os.path.join(tmp, "b")
+            argv = ["curl", "-sS", "-m", "20", "-D", hdr, "-o", body, "-w", "%{http_code}",
+                    "-H", "Accept: application/vnd.github+json", "-H", "X-GitHub-Api-Version: 2022-11-28",
+                    "-H", "User-Agent: lean-project-panel"]
+            if etag:
+                argv += ["-H", "If-None-Match: " + etag]
+            r = run(argv + [url], self.app.root, env=child_env(), timeout=30)
+            if r["code"] != 0:
+                raise RuntimeError("Could not reach GitHub's public information (%s)."
+                                   % (r["err"].strip().splitlines() or ["curl failed"])[-1][:200])
+            code = r["out"].strip()[-3:]
+            headers = {}
+            try:
+                with open(hdr, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if ":" in line:
+                            k, v = line.split(":", 1)
+                            headers[k.strip().lower()] = v.strip()
+                with open(body, "rb") as f:
+                    raw = f.read()
+            except OSError:
+                raw = b""
+        if code == "304" and cached is not None:
+            return cached
+        if code == "200":
+            data = json.loads(raw.decode("utf-8"))
+            if headers.get("etag"):
+                self.cache[url] = (headers["etag"], data)
+            return data
+        if code in ("403", "429") and headers.get("x-ratelimit-remaining") == "0":
+            raise RuntimeError("GitHub limits how often its public information may be read. Try again in a while.")
+        if code == "404":
+            raise RuntimeError("GitHub does not show this repository without a sign-in (it may be private). "
+                               "Pull requests and rebuild results cannot be shown.")
+        raise RuntimeError("GitHub answered with code %s." % code)
+
+    @staticmethod
+    def _link(url):
+        return url if isinstance(url, str) and url.startswith("https://github.com/") else None
+
+    def refresh(self):
+        rp = self.repo()
+        with self.lock:
+            if not rp:
+                self.data = {"repo": None, "url": None, "checked": time.time(), "prs": [], "runs": [],
+                             "error": "The project's address is not on github.com, so GitHub's side is not shown."}
+                return self.data
+            full = "%s/%s" % rp
+            d = {"repo": full, "url": "https://github.com/" + full, "checked": time.time(), "error": None,
+                 "prs": [], "runs": []}
+            try:
+                for p in self._get("/repos/%s/pulls?state=open&per_page=30" % full) or []:
+                    d["prs"].append({"number": p.get("number"), "title": p.get("title"), "url": self._link(p.get("html_url")),
+                                     "head": (p.get("head") or {}).get("ref"), "base": (p.get("base") or {}).get("ref"),
+                                     "author": (p.get("user") or {}).get("login"), "draft": bool(p.get("draft"))})
+                runs = (self._get("/repos/%s/actions/runs?per_page=25" % full) or {}).get("workflow_runs") or []
+                for w in runs:
+                    d["runs"].append({"branch": w.get("head_branch"), "sha": w.get("head_sha"),
+                                      "status": w.get("status"), "conclusion": w.get("conclusion"),
+                                      "url": self._link(w.get("html_url")), "created": w.get("created_at"),
+                                      "name": w.get("name"), "event": w.get("event")})
+            except (RuntimeError, ValueError) as e:
+                d["error"] = str(e)
+                d["prs"], d["runs"] = self.data.get("prs", []), self.data.get("runs", [])
+            self.data = d
+            return d
+
+    def view(self, st, remote_sha=None):
+        """GitHub's side as it concerns the current branch."""
+        with self.lock:
+            d = dict(self.data)
+        branch = st.get("branch")
+        d["pr"] = next((p for p in d["prs"] if p["head"] == branch), None)
+        d["compare_url"] = None
+        if d.get("url") and branch and not st.get("on_default"):
+            d["compare_url"] = "%s/compare/%s...%s?expand=1" % (d["url"], quote(st.get("default") or "main"), quote(branch))
+        if remote_sha is None and branch:
+            remote_sha = self.app.git.rev("refs/remotes/origin/" + branch)
+        run_ = None
+        for w in d["runs"]:
+            if remote_sha and w["sha"] == remote_sha:
+                run_ = w
+                break
+        if run_ is None:
+            d["rebuild"] = {"state": "none", "text": "None yet for this branch" if remote_sha else "Branch not on GitHub"}
+        else:
+            if run_["status"] != "completed":
+                state, text = "running", "Running"
+            elif run_["conclusion"] == "success":
+                state, text = "passed", "Passed"
+            elif run_["conclusion"] in ("failure", "timed_out", "startup_failure"):
+                state, text = "failed", "Failed"
+            else:
+                state, text = "other", (run_["conclusion"] or "unknown").replace("_", " ").capitalize()
+            d["rebuild"] = {"state": state, "text": text, "url": run_["url"], "sha": run_["sha"][:7]}
+        del d["runs"]
+        return d
+
+
+# --------------------------------------------------------------------------
+# The application
+# --------------------------------------------------------------------------
+
+class App:
+    def __init__(self, root):
+        self.root = os.path.realpath(root)
+        self.name = os.path.basename(self.root)
+        self.key = secrets.token_urlsafe(24)
+        self.port = None
+        self.started = time.time()
+        self.activity = Activity()
+        self.action_lock = threading.Lock()
+        self.busy = None
+        self.errors = collections.deque(maxlen=20)
+        self.git = Git(self)
+        self.lean = Lean(self)
+        self.github = GitHub(self)
+        self.build_state = {"running": False, "time": None, "ok": None, "summary": "Not checked yet in this session.",
+                            "problems": [], "live": ""}
+        self.httpd = None
+        self.stopping = threading.Event()
+        self._gh_wanted = threading.Event()
+        self._gh_fast_until = 0
+        self._files_cache = (0, None)
+        self.build_proc = None
+
+    # ---- project facts -------------------------------------------------
+
+    def project_info(self):
+        info = {"name": self.name, "root": self.root, "toolchain": "", "mathlib": False, "mathlib_built": False}
+        try:
+            with open(os.path.join(self.root, "lean-toolchain"), "r", encoding="utf-8") as f:
+                info["toolchain"] = f.read().strip()
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(self.root, "lake-manifest.json"), "r", encoding="utf-8") as f:
+                man = json.load(f)
+            info["mathlib"] = any((p.get("name") or "").lower() == "mathlib" for p in man.get("packages", []))
+        except (OSError, ValueError):
+            pass
+        if info["mathlib"]:
+            lib = os.path.join(self.root, ".lake", "packages", "mathlib", ".lake", "build", "lib")
+            try:
+                info["mathlib_built"] = os.path.isdir(lib) and bool(os.listdir(lib))
+            except OSError:
+                info["mathlib_built"] = False
+        return info
+
+    def files(self, fresh=False):
+        now = time.time()
+        if not fresh and self._files_cache[1] is not None and now - self._files_cache[0] < 2.0:
+            return self._files_cache[1]
+        st_files = {f["path"]: f["kind"] for f in self.git.status()["files"]}
+        out = []
+        for p in self.git.tracked_files():
+            low = p.lower()
+            if p.startswith("panel/") or not low.endswith(VIEWABLE):
+                continue
+            if any(part.startswith(".") for part in p.split("/")):
+                continue                    # .github, .lake and the like are not for reading here
+            if not os.path.isfile(os.path.join(self.root, p)):
+                continue
+            out.append({"path": p, "lean": low.endswith(".lean"), "editable": low.endswith(EDITABLE),
+                        "change": st_files.get(p)})
+        out.sort(key=lambda f: (0 if f["lean"] else 1, f["path"].lower()))
+        self._files_cache = (now, out)
+        return out
+
+    def _resolve(self, path, must_edit=False):
+        """Accept only files that the file list offers.  Returns the absolute path."""
+        allowed = {f["path"]: f for f in self.files()}
+        if path not in allowed:
+            raise PermissionError("The panel does not open this file.")
+        if must_edit and not allowed[path]["editable"]:
+            raise PermissionError("The panel does not change files of this kind.")
+        full = os.path.realpath(os.path.join(self.root, path))
+        if not full.startswith(self.root + os.sep):
+            raise PermissionError("The file lies outside the project.")
+        return full
+
+    def read_file(self, path):
+        full = self._resolve(path)
+        if os.path.getsize(full) > MAX_FILE:
+            raise ValueError("The file is too large for the panel.")
+        with open(full, "rb") as f:
+            raw = f.read()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("The file is not plain text.")
+        eol = "crlf" if "\r\n" in text else "lf"
+        low = path.lower()
+        return {"path": path, "text": text.replace("\r\n", "\n"), "sha": sha1_text(raw), "eol": eol,
+                "lean": low.endswith(".lean"), "editable": low.endswith(EDITABLE)}
+
+    def save_file(self, path, text, sha, eol, force):
+        full = self._resolve(path, must_edit=True)
+        with open(full, "rb") as f:
+            current = f.read()
+        if sha and sha1_text(current) != sha and not force:
+            return {"ok": False, "conflict": True,
+                    "summary": "Not saved: the file on disk was changed by another program since the panel read it."}
+        data = (text.replace("\n", "\r\n") if eol == "crlf" else text).encode("utf-8")
+        if len(data) > MAX_FILE:
+            return {"ok": False, "summary": "Not saved: the text is too large."}
+        fd, tmp = tempfile.mkstemp(prefix=".panel-save-", dir=os.path.dirname(full))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            try:
+                os.chmod(tmp, os.stat(full).st_mode & 0o777)
+            except OSError:
+                pass
+            os.replace(tmp, full)
+        except OSError as e:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return {"ok": False, "summary": "Not saved: %s" % e}
+        return {"ok": True, "sha": sha1_text(data), "summary": "Saved %s." % path}
+
+    # ---- actions -------------------------------------------------------
+
+    def act(self, label, fn):
+        if not self.action_lock.acquire(False):
+            return {"ok": False, "busy": True,
+                    "summary": "Still working on \"%s\". Wait for it to finish." % ((self.busy or {}).get("label") or "another action")}
+        self.busy = {"label": label, "since": time.time()}
+        rec = []
+        try:
+            res = fn(rec) or {}
+        except Exception as e:
+            self.errors.append(traceback.format_exc())
+            res = {"ok": False, "summary": "The panel itself failed during this action (%s: %s).%s"
+                   % (type(e).__name__, e, ASK_CLAUDE)}
+        finally:
+            self.busy = None
+            self.action_lock.release()
+        self._files_cache = (0, None)
+        entry = self.activity.add(label, res.get("ok"), res.get("summary", ""), rec, detail=res.get("detail"))
+        res["entry"] = entry["id"]
+        if res.get("files_changed") and not self.lean.restart_if_project_changed():
+            self.lean.close_doc()          # what the open file imports may have changed
+        if res.get("pushed"):
+            self._gh_fast_until = time.time() + 240
+        self._gh_wanted.set()
+        return res
+
+    def do_action(self, body):
+        res = self._do_action(body)
+        res["state"] = self.state(body.get("file"))
+        return res
+
+    def _do_action(self, body):
+        name = body.get("name")
+        g = self.git
+        if name == "get":
+            return self.act("Get latest", g.get_latest)
+        if name == "replay":
+            return self.act("Put my changes after GitHub's", g.replay)
+        if name == "record":
+            return self.act("Record my change",
+                            lambda rec: g.record(rec, body.get("paths"), body.get("message"), body.get("new_branch") or None))
+        if name == "send":
+            return self.act("Send to GitHub", g.send)
+        if name == "undo":
+            return self.act("Undo my edits", lambda rec: g.undo(rec, body.get("paths")))
+        if name == "switch":
+            return self.act("Switch branch", lambda rec: g.switch(rec, body.get("branch") or ""))
+        if name == "newbranch":
+            return self.act("Start a new branch", lambda rec: g.new_branch(rec, body.get("branch") or ""))
+        if name == "build":
+            return self.act("Check whole project", self.build)
+        return {"ok": False, "summary": "Unknown action."}
+
+    def build(self, rec):
+        info = self.project_info()
+        if info["mathlib"] and not info["mathlib_built"]:
+            return {"ok": False, "summary":
+                    "Not started: this project uses Mathlib, and Mathlib's compiled files are not on this Mac yet. "
+                    "Building them here would take hours. Ask Claude how to fetch them (the command is lake exe cache get)."}
+        self.build_state.update(running=True, live="")
+        t0 = time.time()
+        r = {"argv": ["lake", "build"], "shown": "lake build", "code": None, "out": "", "err": "", "timed_out": False}
+        try:
+            p = subprocess.Popen(["lake", "build"], cwd=self.root, env=child_env(), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        except OSError as e:
+            self.build_state.update(running=False)
+            return {"ok": False, "summary": "Lean's program lake could not be started: %s" % e}
+        self.build_proc = p
+        chunks = []
+        killer = threading.Timer(3600, p.kill)
+        killer.daemon = True
+        killer.start()
+        try:
+            for raw in p.stdout:
+                line = raw.decode("utf-8", "replace")
+                chunks.append(line)
+                self.build_state["live"] = "".join(chunks[-12:])
+        finally:
+            p.wait()
+            killer.cancel()
+            p.stdout.close()
+            self.build_proc = None
+        r["code"], r["out"], r["seconds"] = p.returncode, "".join(chunks), round(time.time() - t0, 1)
+        rec.append(r)
+        problems = parse_build(r["out"])
+        errors = [x for x in problems if x["severity"] == "error"]
+        opens = [x for x in problems if x["severity"] == "warning" and re.search(r"declaration uses .?sorry", x["text"])]
+        ok = r["code"] == 0
+        if ok:
+            summary = "The whole project passes Lean's check (%.0f s)." % r["seconds"]
+            summary += (" %d result%s still open (proof missing)." % (len(opens), "" if len(opens) == 1 else "s")
+                        if opens else " No proof is missing.")
+        else:
+            summary = "Lean's check of the whole project failed: %d error%s." % (len(errors), "" if len(errors) == 1 else "s") \
+                if errors else "Lean's check of the whole project failed. See the command's answer."
+        self.build_state.update(running=False, time=time.time(), ok=ok, summary=summary,
+                                problems=problems[:200], live="")
+        return {"ok": ok, "summary": summary}
+
+    # ---- state for the page ---------------------------------------------
+
+    def state(self, file_path=None):
+        # The time is taken before anything is read, so that the page can tell which of two
+        # descriptions is the older one even when their answers arrive out of order.
+        now = time.time()
+        st = self.git.status()
+        info = self.project_info()
+        g = {"ok": st["ok"], "branch": st["branch"], "default": st.get("default"), "on_default": st.get("on_default"),
+             "upstream": st["upstream"], "ahead": st["ahead"], "behind": st["behind"], "files": st["files"],
+             "situation": st["situation"], "last_fetch": self.git.last_fetch, "identity": self.git.identity()}
+        remote_sha = None
+        if st["ok"]:
+            b = self.git.branches()
+            remote_sha = b.pop("remote_sha").get(st["branch"]) or ""
+            g["branches"] = b
+            g["on_github"] = bool(st["branch"]) and st["branch"] in g["branches"]["remote"]
+            g["incoming"] = self.git.commits("HEAD.." + st["upstream"]) if st["upstream"] and st["behind"] and not st["gone"] else []
+            if st["upstream"] and st["ahead"] and not st["gone"]:
+                g["unsent"] = self.git.commits(st["upstream"] + "..HEAD")
+            elif st["branch"] and not g["on_github"] and not st["on_default"]:
+                g["unsent"] = self.git.commits("origin/%s..HEAD" % st.get("default"))
+            else:
+                g["unsent"] = []
+            g["recent"] = self.git.commits("HEAD", n=8)
+            g["suggest_branch"] = self.git.suggest_branch(b)
+        nxt = None
+        if st["ok"] and st["situation"]["code"] == "diverged":
+            nxt = "get"
+        if st["ok"] and st["situation"]["code"] == "ok":
+            if st["behind"] > 0:
+                nxt = "get"
+            elif st["files"]:
+                nxt = "record"
+            elif g.get("unsent") and not st.get("on_default"):
+                nxt = "send"
+        out = {"panel": {"version": VERSION, "python": platform.python_version(), "system": platform.platform()},
+               "project": info, "git": g, "github": self.github.view(st, remote_sha) if st["ok"] else None,
+               "lean": self.lean.status(), "build": {k: v for k, v in self.build_state.items()},
+               "busy": self.busy, "activity": self.activity.recent(12), "next": nxt, "now": now}
+        if file_path:
+            try:
+                full = self._resolve(file_path)
+                with open(full, "rb") as f:
+                    out["file"] = {"path": file_path, "exists": True, "sha": sha1_text(f.read())}
+            except (OSError, PermissionError):
+                out["file"] = {"path": file_path, "exists": False, "sha": None}
+        return out
+
+    def report(self):
+        st = self.git.status()
+        info = self.project_info()
+        lines = ["Lean panel report, " + time.strftime("%Y-%m-%d %H:%M:%S %Z"),
+                 "Panel %s; Python %s; %s" % (VERSION, platform.python_version(), platform.platform()),
+                 "Project %s at %s; toolchain %s; Mathlib %s" % (info["name"], info["root"], info["toolchain"] or "?",
+                                                                 "yes" if info["mathlib"] else "no")]
+        for argv in (["git", "--version"], ["lake", "--version"]):
+            r = run(argv, self.root, env=child_env(), timeout=20)
+            lines.append("%s -> %s" % (" ".join(argv), (r["out"].strip() or r["err"].strip() or "no answer").splitlines()[0]))
+        lines += ["", "Branch %s; follows %s; ahead %s, behind %s; situation: %s %s"
+                  % (st["branch"], st["upstream"], st["ahead"], st["behind"], st["situation"]["code"], st["situation"]["text"])]
+        lines.append("Changed files: " + (", ".join("%s (%s)" % (f["path"], f["kind"]) for f in st["files"]) or "none"))
+        r = self.git.git("status", "--short", "--branch", background=True)
+        lines += ["git status --short --branch:", r["out"].rstrip() or r["err"].rstrip()]
+        lf = self.git.last_fetch
+        lines += ["", "Last look at GitHub: %s %s" % ("never" if not lf["time"] else time.strftime("%H:%M:%S", time.localtime(lf["time"])),
+                                                      "ok" if lf["ok"] else lf["text"])]
+        gh = self.github.view(st) if st["ok"] else {}
+        lines.append("GitHub: repo %s; pull request for this branch: %s; rebuild: %s; note: %s"
+                     % (gh.get("repo"), (gh.get("pr") or {}).get("number"), (gh.get("rebuild") or {}).get("text"), gh.get("error")))
+        ls = self.lean.status()
+        lines += ["", "Lean: %s %s" % (ls["status"], ls["detail"])]
+        if ls["stderr"]:
+            lines += ["Lean's own notes:", ls["stderr"]]
+        b = self.build_state
+        lines.append("Whole-project check: %s" % b["summary"])
+        lines += ["", "Recent actions (oldest first):"]
+        for e in self.activity.recent(8, include_quiet=True):
+            lines.append("- %s  %s  [%s]  %s" % (time.strftime("%H:%M:%S", time.localtime(e["time"])), e["label"],
+                                                  "ok" if e["ok"] else "NOT ok", e["summary"]))
+            for c in e["commands"]:
+                lines.append("    $ %s   (exit %s, %s s)" % (c["cmd"], c["code"], c["seconds"]))
+                for ol in tail(c["output"], lines=25, chars=2500).splitlines():
+                    lines.append("      " + ol)
+        if self.errors:
+            lines += ["", "Errors inside the panel:"] + [tail(x, lines=12) for x in list(self.errors)[-3:]]
+        return redact("\n".join(lines)) + "\n"
+
+    # ---- background work -------------------------------------------------
+
+    def _background(self):
+        next_fetch = time.time() + 1.5
+        next_gh = time.time() + 1.5
+        while not self.stopping.is_set():
+            now = time.time()
+            try:
+                if now >= next_fetch:
+                    next_fetch = now + 300
+                    if self.action_lock.acquire(False):
+                        try:
+                            rec = []
+                            f = self.git.fetch(rec, background=True)
+                            self.activity.add("Look at GitHub (automatic)", f["ok"], f["text"] or "Looked at GitHub.", rec, quiet=True)
+                        finally:
+                            self.action_lock.release()
+                if now >= next_gh or self._gh_wanted.is_set():
+                    self._gh_wanted.clear()
+                    d = self.github.refresh()
+                    running = any(w.get("status") != "completed" for w in d.get("runs", [])[:5])
+                    next_gh = time.time() + (15 if (running or time.time() < self._gh_fast_until) else 300)
+            except Exception:
+                self.errors.append(traceback.format_exc())
+            self._gh_wanted.wait(2.0)
+
+    # ---- running ---------------------------------------------------------
+
+    def serve(self, port=None, host="127.0.0.1"):
+        Handler.app = self
+        last = None
+        for cand in ([port] if port is not None else list(range(8765, 8786)) + [0]):
+            try:
+                self.httpd = ThreadingHTTPServer((host, cand), Handler)
+                break
+            except OSError as e:
+                last = e
+        if self.httpd is None:
+            raise last
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self._background, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        return self.url()
+
+    def url(self):
+        return "http://127.0.0.1:%d/?k=%s" % (self.port, self.key)
+
+    def shutdown(self):
+        if self.stopping.is_set():
+            return
+        self.stopping.set()
+        self._gh_wanted.set()
+        try:
+            self.lean.stop()
+        except Exception:
+            pass
+        bp = self.build_proc
+        if bp is not None and bp.poll() is None:
+            try:
+                bp.kill()
+            except OSError:
+                pass
+        if self.httpd is not None:
+            try:
+                self.httpd.shutdown()
+                self.httpd.server_close()
+            except Exception:
+                pass
+
+
+def parse_build(text):
+    """Pick the located messages out of `lake build` output."""
+    out, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"^(error|warning|info): (?:\./)*(.+?\.lean):(\d+):(\d+): ?(.*)$", line)
+        if m:
+            cur = {"severity": m.group(1), "path": m.group(2), "line": int(m.group(3)), "col": int(m.group(4)),
+                   "text": m.group(5)}
+            out.append(cur)
+        elif cur is not None and line and not re.match(r"^(✔|✖|⚠|ℹ|error:|warning:|info:|trace:|Build |Some required|- )", line):
+            if len(cur["text"]) < 1500:
+                cur["text"] += "\n" + line
+        else:
+            cur = None
+    return out
+
+
+# --------------------------------------------------------------------------
+# The web side
+# --------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    app = None
+    server_version = "LeanPanel"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # ---- plumbing --------------------------------------------------------
+
+    def _send(self, code, body, ctype):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                         "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _answer_error(self, code, text):
+        try:
+            self._json(code, {"error": text})
+        except ConnectionError:
+            pass
+
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").strip().lower()
+        return host in ("127.0.0.1:%d" % self.app.port, "localhost:%d" % self.app.port)
+
+    def _key_ok(self):
+        given = self.headers.get("X-Panel-Key") or ""
+        return hmac.compare_digest(given.encode("utf-8"), self.app.key.encode("utf-8"))
+
+    def _origin_ok(self):
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True
+        return origin.lower() in ("http://127.0.0.1:%d" % self.app.port, "http://localhost:%d" % self.app.port)
+
+    def _guard(self):
+        if not self._host_ok():
+            self._json(403, {"error": "This address is not the panel's own."})
+            return False
+        if not self._origin_ok() or not self._key_ok():
+            self._json(403, {"error": "The page's key is missing or wrong. Start the panel again from its launcher."})
+            return False
+        return True
+
+    # ---- GET -------------------------------------------------------------
+
+    def do_GET(self):
+        try:
+            u = urlparse(self.path)
+            if u.path in STATIC:
+                if not self._host_ok():
+                    return self._json(403, {"error": "This address is not the panel's own."})
+                name, ctype = STATIC[u.path]
+                try:
+                    with open(os.path.join(PAGE_DIR, name), "rb") as f:
+                        return self._send(200, f.read(), ctype)
+                except OSError:
+                    return self._send(404, b"missing", "text/plain; charset=utf-8")
+            if not u.path.startswith("/api/"):
+                return self._send(404, b"not found", "text/plain; charset=utf-8")
+            if not self._guard():
+                return
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            app = self.app
+            if u.path == "/api/ping":
+                return self._json(200, {"ok": True, "project": app.root, "version": VERSION})
+            if u.path == "/api/state":
+                return self._json(200, app.state(q.get("file")))
+            if u.path == "/api/files":
+                return self._json(200, {"files": app.files(fresh=True)})
+            if u.path == "/api/file":
+                return self._json(200, app.read_file(q.get("path", "")))
+            if u.path == "/api/diff":
+                return self._json(200, {"diff": redact(app.git.diff(q.get("path") or None))})
+            if u.path == "/api/report":
+                return self._json(200, {"report": app.report()})
+            return self._json(404, {"error": "Unknown address."})
+        except ConnectionError:
+            pass                       # the browser closed the connection; nothing to answer
+        except (PermissionError, ValueError, OSError) as e:
+            self._answer_error(400, str(e))
+        except Exception as e:
+            self.app.errors.append(traceback.format_exc())
+            self._answer_error(500, "The panel failed: %s: %s" % (type(e).__name__, e))
+
+    # ---- POST ------------------------------------------------------------
+
+    def do_POST(self):
+        try:
+            u = urlparse(self.path)
+            if not u.path.startswith("/api/"):
+                return self._send(404, b"not found", "text/plain; charset=utf-8")
+            if not self._guard():
+                return
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 6 * 1024 * 1024:
+                return self._json(413, {"error": "Too large."})
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
+            if not isinstance(body, dict):
+                return self._json(400, {"error": "Bad request."})
+            app = self.app
+            if u.path == "/api/lean":
+                path = body.get("path", "")
+                app._resolve(path)
+                if not path.lower().endswith(".lean"):
+                    return self._json(400, {"error": "Not a Lean file."})
+                text = body.get("text")
+                line = body.get("line")
+                return self._json(200, app.lean.check(path, text if isinstance(text, str) else None,
+                                                      int(body.get("version") or 0),
+                                                      int(line) if isinstance(line, int) else None,
+                                                      float(body.get("wait") or 8)))
+            if u.path == "/api/lean/close":
+                app.lean.close_doc()
+                return self._json(200, {"ok": True})
+            if u.path == "/api/lean/restart":
+                app.lean.stop()
+                app.lean.ensure()
+                return self._json(200, {"ok": True, "lean": app.lean.status()})
+            if u.path == "/api/save":
+                res = app.save_file(body.get("path", ""), body.get("text") if isinstance(body.get("text"), str) else "",
+                                    body.get("sha"), body.get("eol") or "lf", bool(body.get("force")))
+                return self._json(200, res)
+            if u.path == "/api/action":
+                return self._json(200, app.do_action(body))
+            if u.path == "/api/quit":
+                self._json(200, {"ok": True})
+                threading.Thread(target=_quit_soon, args=(app,), daemon=True).start()
+                return
+            return self._json(404, {"error": "Unknown address."})
+        except ConnectionError:
+            pass                       # the browser closed the connection; nothing to answer
+        except (PermissionError, ValueError, OSError) as e:
+            self._answer_error(400, str(e))
+        except Exception as e:
+            self.app.errors.append(traceback.format_exc())
+            self._answer_error(500, "The panel failed: %s: %s" % (type(e).__name__, e))
+
+
+def _quit_soon(app):
+    time.sleep(0.3)
+    app.shutdown()          # main() notices this, tidies up and ends the program
+
+
+# --------------------------------------------------------------------------
+# Starting from the command line
+# --------------------------------------------------------------------------
+
+def _instance_path(root):
+    return os.path.join(tempfile.gettempdir(), "lean-panel-%s.json" % hashlib.sha1(root.encode("utf-8")).hexdigest()[:12])
+
+
+def _remove_instance_file(app):
+    try:
+        os.unlink(_instance_path(app.root))
+    except OSError:
+        pass
+
+
+def _running_instance(root):
+    """If a panel for this project is already running, return its address."""
+    try:
+        with open(_instance_path(root), "r", encoding="utf-8") as f:
+            inst = json.load(f)
+        import urllib.request
+        req = urllib.request.Request("http://127.0.0.1:%d/api/ping" % inst["port"], headers={"X-Panel-Key": inst["key"]})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=2) as resp:
+            ans = json.loads(resp.read().decode("utf-8"))
+        if ans.get("ok") and ans.get("project") == root:
+            return "http://127.0.0.1:%d/?k=%s" % (inst["port"], inst["key"])
+    except Exception:
+        pass
+    return None
+
+
+def find_project(start):
+    d = os.path.realpath(start)
+    while True:
+        if os.path.exists(os.path.join(d, "lean-toolchain")) or os.path.exists(os.path.join(d, ".git")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description="Lean project panel")
+    ap.add_argument("project", nargs="?", help="the project folder (default: the folder that holds this panel)")
+    ap.add_argument("--port", type=int, default=None)
+    ap.add_argument("--no-browser", action="store_true", help="do not open the page in a browser")
+    args = ap.parse_args(argv)
+    root = find_project(args.project or os.path.dirname(HERE))
+    if root is None:
+        print("No Lean project found here (no lean-toolchain file and no .git folder).")
+        return 2
+    root = os.path.realpath(root)
+    existing = _running_instance(root)
+    if existing:
+        print("The panel for this project is already running. Opening its page again:\n  " + existing)
+        if not args.no_browser:
+            import webbrowser
+            webbrowser.open(existing)
+        return 0
+    app = App(root)
+    url = app.serve(port=args.port)
+    try:
+        fd = os.open(_instance_path(root), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "port": app.port, "key": app.key}, f)
+    except OSError:
+        pass
+
+    def stop(*_):
+        app.shutdown()
+
+    for sig in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), stop)
+    print("Lean panel %s for the project %s" % (VERSION, app.name))
+    print("")
+    print("The page should open in your browser by itself. Its address is:")
+    print("  " + url)
+    print("")
+    print("Leave this window open while you use the panel.")
+    print("To stop the panel: press Quit on the page, or close this window.")
+    sys.stdout.flush()
+    if not args.no_browser:
+        import webbrowser
+        webbrowser.open(url)
+    while not app.stopping.is_set():
+        time.sleep(0.3)
+    _remove_instance_file(app)
+    print("")
+    print("The panel has stopped. You can close this window.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    _code = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(_code)

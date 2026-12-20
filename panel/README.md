@@ -95,4 +95,4 @@ When Git is in a state the panel does not know (a half-finished merge, a conflic
 - `page/` is the page. `page/editor.bundle.js` is built from `src/editor-entry.js`; see `src/README.md`.
 - `tests/test_panel.py` runs the program against a stand-in for GitHub: `python3 panel/tests/test_panel.py`. The Lean tests need `lake` on the PATH.
 
-Third-party parts: the editor is CodeMirror 6 (MIT licence, by Marijn Haverbeke and others). The table of symbol abbreviations, `page/abbreviations.json`, comes from the Lean 4 extension for VS Code (package `@leanprover/unicode-input`, Apache-2.0 licence), and the typing rules follow that package.
+Third-party parts: the editor is CodeMirror 6 (MIT licence, by Marijn Haverbeke and others). The table of symbol abbreviations, `page/abbreviations.json`, comes from the Lean 4 extension for VS Code (package `@leanprover/unicode-input`, Apache-2.0 licence), and the typing rules follow that package. The licence texts are in `THIRD-PARTY-LICENSES.md`.

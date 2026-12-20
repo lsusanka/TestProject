@@ -976,6 +976,46 @@ class CommandLineTests(unittest.TestCase):
         self.call(port, key, "/api/quit", {})
         self.assertEqual(p.wait(timeout=15), 0)
 
+    @unittest.skipUnless(os.name == "posix", "the launcher is a shell script")
+    def test_panel_kept_outside_the_project(self):
+        # As when the panel lies in Dropbox and the project elsewhere.
+        away = os.path.join(self.sb.tmp, "Lean App Created by Claude")
+        os.mkdir(away)
+        shutil.copy(os.path.join(PANEL_DIR, "panel.py"), away)
+        shutil.copy(os.path.join(PANEL_DIR, "Start Panel.command"), away)
+        shutil.copytree(os.path.join(PANEL_DIR, "page"), os.path.join(away, "page"))
+        real = os.path.realpath(self.sb.work)
+        # 1. started in a terminal that stands in the project, without naming the project
+        p = subprocess.Popen([sys.executable, "-B", os.path.join(away, "panel.py"), "--no-browser", "--port", "0"],
+                             cwd=os.path.join(self.sb.work), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.procs.append(p)
+        url = ""
+        for _ in range(12):
+            line = p.stdout.readline().decode()
+            if "http://127.0.0.1:" in line:
+                url = line.strip()
+            if "To stop the panel" in line or not line:
+                break
+        port, key = int(url.split(":")[2].split("/")[0]), url.split("k=")[1]
+        self.assertEqual(self.call(port, key, "/api/ping")["project"], real)
+        page = OPENER.open("http://127.0.0.1:%d/" % port, timeout=10).read().decode()
+        self.assertIn("editor.bundle.js", page)
+        self.call(port, key, "/api/quit", {})
+        self.assertEqual(p.wait(timeout=15), 0)
+        self.assertEqual(os.listdir(away).count("__pycache__"), 0)
+        # 2. started in a terminal that stands nowhere in particular: a plain explanation
+        r = subprocess.run([sys.executable, "-B", os.path.join(away, "panel.py"), "--no-browser"], cwd=self.sb.tmp,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("does not know which project", r.stdout.decode())
+        # 3. the launcher, told the project by the file beside it
+        with open(os.path.join(away, "project-folder.txt"), "w") as f:
+            f.write(self.sb.work + "  \n")
+        p, port, key, text = self.start([os.path.join(away, "Start Panel.command"), "--no-browser", "--port", "0"])
+        self.assertEqual(self.call(port, key, "/api/ping")["project"], real)
+        self.call(port, key, "/api/quit", {})
+        self.assertEqual(p.wait(timeout=15), 0)
+
     @unittest.skipUnless(HAVE_LAKE and os.name == "posix", "needs Lean")
     def test_closing_the_window_stops_lean_too(self):
         import signal

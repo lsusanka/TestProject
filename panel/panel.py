@@ -1952,13 +1952,23 @@ def find_project(start):
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="Lean project panel")
-    ap.add_argument("project", nargs="?", help="the project folder (default: the folder that holds this panel)")
+    ap.add_argument("project", nargs="?", help="the project folder (default: the folder you are in, "
+                                               "or the project that holds this panel)")
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--no-browser", action="store_true", help="do not open the page in a browser")
     args = ap.parse_args(argv)
-    root = find_project(args.project or os.path.dirname(HERE))
+    # Which project?  The one named on the command line; else the one this panel lies in;
+    # else the one the terminal is in (the panel may be kept elsewhere, for example in Dropbox).
+    if args.project:
+        root = find_project(args.project)
+    else:
+        root = find_project(os.path.dirname(HERE)) or find_project(os.getcwd())
     if root is None:
-        print("No Lean project found here (no lean-toolchain file and no .git folder).")
+        print("The panel does not know which project to show.")
+        print("")
+        print("Start it from inside the project folder. In VS Code: open the project, then in the")
+        print("menu bar click Terminal, then New Terminal. Type  python3  and a space, drag the file")
+        print("panel.py from the Finder into the terminal, and press Return.")
         return 2
     root = os.path.realpath(root)
     existing = _running_instance(root)

@@ -6,13 +6,17 @@ It is a second, narrower front panel over the same two programs that VS Code dri
 
 ## Start and stop
 
-1. In the Finder, open the project folder, then the folder `panel`.
-2. Double-click `Start Panel.command`. A Terminal window opens and prints a few lines. Leave that window open.
-3. Your browser opens the panel's page by itself.
+The panel's own files (`panel.py` and the folder `page`) may lie inside the project, in a folder `panel`, or anywhere else, for example in Dropbox. The project itself must not lie in Dropbox.
 
-To stop, press **Quit** at the top right of the page. The Terminal window then says that the panel has stopped, and you can close it.
+**From a terminal.** This always works.
 
-If double-clicking does not work, open a terminal in the project folder (in VS Code: **Terminal**, then **New Terminal**), type `python3 panel/panel.py` and press Return.
+1. Open the project in VS Code. In the menu bar click **Terminal**, then **New Terminal**.
+2. Type `python3` and a space. Drag the file `panel.py` from the Finder into the terminal, so that its address appears. Press Return.
+3. The terminal prints a few lines, and your browser opens the panel's page. Leave the terminal open.
+
+**From the Finder.** Where the file `Start Panel.command` is present: double-click it. A Terminal window opens; leave it open. Kept outside the project, the launcher takes the project named in a file `project-folder.txt` beside it (one line, for example `~/_Lean/TestProject`), and otherwise `_Lean/TestProject` in your home folder.
+
+To stop, press **Quit** at the top right of the page. The terminal then says that the panel has stopped.
 
 Starting the panel a second time does no harm: it opens the page of the panel that is already running.
 

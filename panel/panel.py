@@ -27,7 +27,7 @@ import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.1 (19 December 2026)"
+VERSION = "0.2 (20 December 2026)"
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE_DIR = os.path.join(HERE, "page")
 STANDARD_AXIOMS = ("propext", "Classical.choice", "Quot.sound")
@@ -206,8 +206,10 @@ def explain_remote_error(r):
             or "invalid username or token" in t or "could not read password" in t
             or "password authentication is not supported" in t):
         return ("GitHub refused the sign-in. The token in your keychain is missing, wrong or expired. "
-                "Make a new token at github.com/settings/tokens (classic, scope repo), then run this once in a terminal: "
-                "git push   and give your user name and the token when asked.")
+                "If you have no token at hand, make one at github.com/settings/tokens (classic, scope repo). "
+                "Then run this line once in a terminal that stands in the project, and give your user name "
+                "and the token when asked:   GIT_ASKPASS= git push -u origin HEAD   "
+                "That line also sends what was waiting, and stores the token for the panel.")
     if "permission to" in t and "denied" in t or "error: 403" in t or "requested url returned error: 403" in t:
         return ("GitHub says this account may not write to the repository. "
                 "The owner has to invite the account as a collaborator, or the token lacks the scope repo.")
@@ -231,6 +233,7 @@ class Git:
         self.last_fetch = {"time": None, "ok": None, "text": "Not checked yet."}
         self._default = None
         self._identity = None
+        self._identity_at = 0.0
         self._git_dir = None
 
     def git(self, *args, **kw):
@@ -268,10 +271,13 @@ class Git:
         return "main"
 
     def identity(self, refresh=False):
-        if self._identity is None or refresh:
+        # Read afresh every few seconds: the name may be set in a terminal while the panel runs,
+        # and the Record box and the proposed branch name must not show the old one.
+        if self._identity is None or refresh or time.time() - self._identity_at > 5:
             n = self.git("config", "user.name", background=True)["out"].strip()
             e = self.git("config", "user.email", background=True)["out"].strip()
             self._identity = {"name": n, "email": e}
+            self._identity_at = time.time()
         return self._identity
 
     def remote_url(self):

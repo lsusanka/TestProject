@@ -1,6 +1,6 @@
 # Lean panel
 
-One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.1, 19 December 2026. Written by Claude at Larry's request.
+One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.2, 20 December 2026. Written by Claude at Larry's request.
 
 It is a second, narrower front panel over the same two programs that VS Code drives: Git, which talks to GitHub, and Lean. VS Code does not need to be open. Close a file in VS Code before you edit it in the panel, so that two editors do not hold different versions.
 
@@ -87,7 +87,7 @@ When Git is in a state the panel does not know (a half-finished merge, a conflic
 - Pull requests and rebuild results come from GitHub's public information. For a private repository they are not shown.
 - For a project that uses Mathlib, the panel does not fetch Mathlib's compiled files. Until they are on the Mac it refuses **Check whole project** and tells Lean not to build them.
 - New files cannot be created in the panel.
-- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Not yet tested on a Mac, nor in Firefox or Safari.
+- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. Not yet tried in Safari.
 
 ## For whoever maintains it
 

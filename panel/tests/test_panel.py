@@ -364,6 +364,20 @@ class GitTests(unittest.TestCase):
             self.assertFalse(r["ok"], body)
             self.assertIn("does not handle", r["summary"])
 
+    def test_name_set_while_the_panel_runs(self):
+        # The name in the Record box, and the branch name proposed from it, follow a change made
+        # in a terminal while the panel runs.  (On 20 December 2026 the box still showed the
+        # name the panel had read when it started.)
+        sh(["git", "config", "user.name", "oldname"], self.sb.work)
+        self.g._identity = None
+        self.assertEqual(self.g.identity()["name"], "oldname")
+        self.assertTrue(self.g.suggest_branch().startswith("oldname-"), self.g.suggest_branch())
+        sh(["git", "config", "user.name", "New Name"], self.sb.work)
+        self.assertEqual(self.g.identity()["name"], "oldname")      # within the few seconds, not read again
+        self.g._identity_at -= 60                                    # some seconds later
+        self.assertEqual(self.g.identity()["name"], "New Name")
+        self.assertTrue(self.g.suggest_branch().startswith("new-"), self.g.suggest_branch())
+
     def test_no_identity(self):
         sh(["git", "config", "--unset", "user.name"], self.sb.work)
         sh(["git", "config", "--unset", "user.email"], self.sb.work)
@@ -488,6 +502,7 @@ class RemoteTroubleTests(unittest.TestCase):
             self.assertLess(time.time() - t0, 20)
             self.assertFalse(r["ok"])
             self.assertIn("refused the sign-in", r["summary"])
+            self.assertIn("GIT_ASKPASS= git push -u origin HEAD", r["summary"])     # the line that worked on the Mac
             r = self.app.do_action({"name": "get"})
             self.assertFalse(r["ok"])
             self.assertIn("refused the sign-in", r["summary"])

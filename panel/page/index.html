@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lean panel</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top">
+  <div class="row" id="row1">
+    <div id="proj">
+      <span id="projName">Lean panel</span>
+      <button id="branchBtn" type="button" title="Switch to another branch, or start a new one">Branch</button>
+    </div>
+    <div id="chips"></div>
+  </div>
+  <div class="row" id="buttons">
+    <button type="button" data-act="get" title="Looks at GitHub and brings new changes for this branch to your Mac.&#10;Runs: git fetch, then git merge --ff-only">Get latest</button>
+    <button type="button" data-act="build" title="Lets Lean check every file of the project, as GitHub does after each push.&#10;Runs: lake build">Check whole project</button>
+    <button type="button" data-act="record" title="Records your saved changes on your Mac, with your name, the time and a message.&#10;Runs: git add, then git commit">Record my change</button>
+    <button type="button" data-act="send" title="Copies your recorded changes to GitHub.&#10;Runs: git push">Send to GitHub</button>
+    <button type="button" data-act="undo" title="Puts files back as they were last recorded.&#10;Runs: git checkout HEAD -- file">Undo my edits</button>
+    <span class="spacer"></span>
+    <button type="button" id="reportBtn" title="Copies a description of the present state, with the last commands and their answers, for pasting into a chat with Claude">Copy report for Claude</button>
+    <button type="button" id="quitBtn" title="Stops the panel's program">Quit</button>
+  </div>
+  <div id="banner" hidden></div>
+  <div id="notice" hidden></div>
+</header>
+
+<main>
+  <aside id="left">
+    <section>
+      <h2>Results in this file</h2>
+      <div id="resultsSummary" class="small muted"></div>
+      <div id="results"></div>
+    </section>
+    <section>
+      <h2>Files</h2>
+      <div id="files"></div>
+    </section>
+    <section>
+      <h2>On GitHub</h2>
+      <div id="github"></div>
+    </section>
+    <section>
+      <h2>Latest recorded changes</h2>
+      <div id="recent"></div>
+    </section>
+  </aside>
+
+  <section id="center">
+    <div id="fileBar">
+      <span id="fileName" class="mono"></span>
+      <span id="fileState" class="small"></span>
+      <span class="spacer"></span>
+      <span id="cursorPos" class="small muted"></span>
+      <button type="button" id="saveBtn" title="Writes your edits to the file on your Mac (Command-S)">Save</button>
+    </div>
+    <div id="fileNote" hidden></div>
+    <div id="editor"></div>
+  </section>
+
+  <aside id="right">
+    <section id="goalBox">
+      <h2 id="goalTitle">Lean at this line</h2>
+      <div id="goals"></div>
+    </section>
+    <section id="msgBox">
+      <h2 id="msgTitle">Lean's messages</h2>
+      <div id="messages"></div>
+    </section>
+  </aside>
+</main>
+
+<footer id="activity">
+  <div id="lastAction">
+    <span id="lastText"></span>
+    <span class="spacer"></span>
+    <button type="button" id="activityBtn" title="Shows the commands the panel ran and what they answered">Show commands</button>
+  </div>
+  <div id="activityList" hidden></div>
+</footer>
+
+<div id="overlay" hidden><div id="dialog" role="dialog" aria-modal="true"></div></div>
+<div id="menu" hidden></div>
+<div id="toast" hidden></div>
+
+<script src="editor.bundle.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

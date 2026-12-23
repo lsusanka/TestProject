@@ -1,6 +1,6 @@
 # Lean panel
 
-One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.2, 20 December 2026. Written by Claude at Larry's request.
+One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.3, 23 December 2026. Written by Claude at Larry's request.
 
 It is a second, narrower front panel over the same two programs that VS Code drives: Git, which talks to GitHub, and Lean. VS Code does not need to be open. Close a file in VS Code before you edit it in the panel, so that two editors do not hold different versions.
 
@@ -24,7 +24,7 @@ If macOS asks whether `python3` may accept incoming network connections, either 
 
 ## What the page shows
 
-- **Top row.** The project, the branch you are on, and five boxes: what is waiting on your Mac, what is new on GitHub, GitHub's last rebuild of this branch, the pull request of this branch, and Lean.
+- **Top row.** The project, the branch you are on, and five boxes: what is waiting on your Mac, what is new on GitHub, GitHub's last rebuild of this branch, the pull request of this branch, and Lean. A box that reads "Could not look" means that the panel could not reach GitHub, not that there is nothing there. The reason stands in the left column, under **On GitHub**.
 - **Buttons.** The button for the natural next step is coloured.
 - **Left.** The results (theorems, definitions) of the open file with their state, the files, GitHub's side, and the latest recorded changes.
 - **Middle.** The file. You can edit Lean files and text files. Lean rechecks as you type, without saving.
@@ -84,10 +84,10 @@ When Git is in a state the panel does not know (a half-finished merge, a conflic
 ## Limits of this version
 
 - Lean's display is plain text: no hovering over a name, no completion of names.
-- Pull requests and rebuild results come from GitHub's public information. For a private repository they are not shown.
+- Pull requests and rebuild results come from GitHub's public information, which the panel reads with the program `curl` from `api.github.com`. Git itself uses another address, `github.com`. A firewall can therefore let one through and stop the other: allow `curl` to reach `api.github.com`. For a private repository they are not shown.
 - For a project that uses Mathlib, the panel does not fetch Mathlib's compiled files. Until they are on the Mac it refuses **Check whole project** and tells Lean not to build them.
 - New files cannot be created in the panel.
-- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. Not yet tried in Safari.
+- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Also with two projects that use Mathlib (Lean 4.35.0 and 4.37.0-rc2). On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. On 23 December 2026 it was started, from inside the project, on a Mac with an Apple chip. Not yet tried in Safari.
 
 ## For whoever maintains it
 

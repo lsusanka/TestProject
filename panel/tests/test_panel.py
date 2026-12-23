@@ -628,6 +628,51 @@ class GitHubTests(unittest.TestCase):
         v = self.view()
         self.assertIsNone(v["repo"])
         self.assertIn("not on github.com", v["error"])
+        self.assertEqual((v["rebuild"]["state"], v["rebuild"]["text"], v["unseen"]), ("unknown", "Not shown", "Not shown"))
+
+    def test_what_was_not_seen_is_not_called_none(self):
+        # 23 December 2026: on one Mac curl could not reach api.github.com, though Git reached github.com.
+        # The boxes then read "None yet for this branch" and "None for this branch", which was untrue.
+        v = self.app.state()["github"]                       # before the first look
+        self.assertEqual((v["unseen"], v["rebuild"]["text"]), ("Not looked yet", "Not looked yet"))
+        good = self.app.github.api
+        self.app.github.api = "http://127.0.0.1:9"           # nothing answers here
+        v = self.view()
+        self.assertIn("Could not reach GitHub's public information", v["error"])
+        self.assertEqual((v["rebuild"]["state"], v["rebuild"]["text"]), ("unknown", "Could not look"))
+        self.assertEqual((v["unseen"], v["pr"]), ("Could not look", None))
+        self.assertIn("pull request for this branch: Could not look; rebuild: Could not look", self.app.report())
+        # The hint about a firewall appears only when Git itself has reached GitHub.
+        self.app.git.last_fetch = {"time": 1.0, "ok": False, "text": "x"}
+        self.assertNotIn("firewall", self.view()["error"])
+        self.app.git.last_fetch = {"time": 1.0, "ok": True, "text": ""}
+        self.assertIn("let the program curl reach api.github.com", self.view()["error"])
+        # Reached again: the boxes know.
+        self.app.github.api = good
+        v = self.view()
+        self.assertEqual((v["unseen"], v["rebuild"]["state"], v["pr"]["number"]), (None, "passed", 7))
+        # Lost again: a finished rebuild of this very change stays true, and a pull request was seen earlier.
+        self.app.github.api = "http://127.0.0.1:9"
+        v = self.view()
+        self.assertEqual((v["unseen"], v["rebuild"]["state"], v["pr"]["number"]), ("Could not look", "passed", 7))
+        # But a rebuild that was running when last seen may have ended since.
+        self.app.github.api = good
+        FakeGitHub.mode = "running"
+        self.assertEqual(self.view()["rebuild"]["state"], "running")
+        self.app.github.api = "http://127.0.0.1:9"
+        self.assertEqual(self.view()["rebuild"]["text"], "Could not look")
+        # That a branch is not on GitHub is known from Git, not from the public information.
+        self.assertTrue(self.app.do_action({"name": "newbranch", "branch": "work-2"})["ok"])
+        self.assertEqual(self.view()["rebuild"]["text"], "Branch not on GitHub")
+        # And after sending, the panel does not promise a result it cannot see.
+        r = self.app.do_action({"name": "send"})
+        self.assertTrue(r["ok"])
+        self.assertIn("cannot see the result at present", r["summary"])
+        self.app.github.api = good
+        self.view()
+        self.sb.write("notes.md", "first line\nmine\nagain\n")
+        self.app.do_action({"name": "record", "paths": ["notes.md"], "message": "Again"})
+        self.assertIn("the result appears in the panel", self.app.do_action({"name": "send"})["summary"])
 
 
 class WebTests(unittest.TestCase):

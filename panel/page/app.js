@@ -258,16 +258,17 @@
 
     // GitHub's rebuild
     const rb = gh.rebuild || { state: "none", text: "Not known" };
-    tone = { passed: "ok", failed: "bad", running: "accent" }[rb.state] || "";
+    const missed = gh.unseen === "Could not look";      // the reason is given in the left column
+    tone = { passed: "ok", failed: "bad", running: "accent", unknown: missed ? "warn" : "" }[rb.state] || "";
     chips.appendChild(chip("GitHub's rebuild", rb.url ? extLink(rb.text, rb.url) : rb.text,
-                           rb.sha ? "of change " + rb.sha : (gh.error && !gh.repo ? "Not shown" : ""), tone, gh.error || null));
+                           rb.sha ? "of change " + rb.sha : (missed && rb.state === "unknown" ? "Reason at the left, On GitHub" : ""), tone, gh.error || null));
 
     // Pull request
     if (gh.pr) {
-      chips.appendChild(chip("Pull request", extLink("#" + gh.pr.number + " open", gh.pr.url), gh.pr.title, "accent"));
+      chips.appendChild(chip("Pull request", extLink("#" + gh.pr.number + (gh.unseen ? ", open when last seen" : " open"), gh.pr.url), gh.pr.title, gh.unseen ? "warn" : "accent"));
     } else {
       const can = gh.compare_url && g.on_github && !g.on_default;
-      chips.appendChild(chip("Pull request", "None for this branch", can ? extLink("Open one on GitHub", gh.compare_url) : "", ""));
+      chips.appendChild(chip("Pull request", gh.unseen || "None for this branch", can ? extLink("Open one on GitHub", gh.compare_url) : "", missed ? "warn" : ""));
     }
 
     // Lean
@@ -376,7 +377,7 @@
     if (gh.error) box.appendChild(el("div", { class: "line small muted", text: gh.error }));
     if (gh.pr) box.appendChild(el("div", { class: "line" }, "Pull request: ", extLink("#" + gh.pr.number + " " + gh.pr.title, gh.pr.url)));
     else if (gh.compare_url && g.on_github && !g.on_default) {
-      box.appendChild(el("div", { class: "line" }, "No pull request for this branch yet. ", extLink("Open one on GitHub", gh.compare_url)));
+      box.appendChild(el("div", { class: "line" }, gh.unseen ? "Whether this branch has a pull request was not seen. " : "No pull request for this branch yet. ", extLink("Open one on GitHub", gh.compare_url)));
     }
     for (const p of (gh.prs || [])) {
       if (gh.pr && p.number === gh.pr.number) continue;

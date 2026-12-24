@@ -27,7 +27,7 @@ import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.2 (20 December 2026)"
+VERSION = "0.3 (23 December 2026)"
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE_DIR = os.path.join(HERE, "page")
 STANDARD_AXIOMS = ("propext", "Classical.choice", "Quot.sound")
@@ -647,8 +647,13 @@ class Git:
             return {"ok": False, "summary": "Not sent. " + explain_remote_error(r)}
         what = ("Sent %d recorded change%s to GitHub." % (n, "" if n == 1 else "s")) if on_github else \
             "Sent the new branch %s to GitHub (%d recorded change%s)." % (st["branch"], n, "" if n == 1 else "s")
-        return {"ok": True, "summary": what + " GitHub now rebuilds the project; the result appears in the panel.",
-                "pushed": True}
+        gh = self.app.github.data
+        if gh.get("repo") and gh.get("error"):
+            after = (" GitHub now rebuilds the project. The panel cannot see the result at present; "
+                     "it appears on the pull request's page.")
+        else:
+            after = " GitHub now rebuilds the project; the result appears in the panel."
+        return {"ok": True, "summary": what + after, "pushed": True}
 
     def undo(self, rec, paths):
         st = self.status()
@@ -1260,8 +1265,12 @@ class GitHub:
                 argv += ["-H", "If-None-Match: " + etag]
             r = run(argv + [url], self.app.root, env=child_env(), timeout=30)
             if r["code"] != 0:
-                raise RuntimeError("Could not reach GitHub's public information (%s)."
-                                   % (r["err"].strip().splitlines() or ["curl failed"])[-1][:200])
+                hint = ""
+                if self.app.git.last_fetch.get("ok"):
+                    hint = (" Git did reach GitHub, so the internet connection works. If a firewall runs on this Mac, "
+                            "let the program curl reach api.github.com.")
+                raise RuntimeError("Could not reach GitHub's public information (%s).%s"
+                                   % ((r["err"].strip().splitlines() or ["curl failed"])[-1][:200], hint))
             code = r["out"].strip()[-3:]
             headers = {}
             try:
@@ -1323,6 +1332,16 @@ class GitHub:
         """GitHub's side as it concerns the current branch."""
         with self.lock:
             d = dict(self.data)
+        # What the panel has not seen must not read as "there is none".
+        if d.get("checked") is None:
+            unseen = "Not looked yet"
+        elif not d.get("repo"):
+            unseen = "Not shown"
+        elif d.get("error"):
+            unseen = "Could not look"
+        else:
+            unseen = None
+        d["unseen"] = unseen
         branch = st.get("branch")
         d["pr"] = next((p for p in d["prs"] if p["head"] == branch), None)
         d["compare_url"] = None
@@ -1335,8 +1354,12 @@ class GitHub:
             if remote_sha and w["sha"] == remote_sha:
                 run_ = w
                 break
-        if run_ is None:
-            d["rebuild"] = {"state": "none", "text": "None yet for this branch" if remote_sha else "Branch not on GitHub"}
+        if not remote_sha:
+            d["rebuild"] = {"state": "none", "text": "Branch not on GitHub"}        # known from Git itself
+        elif unseen and (run_ is None or run_["status"] != "completed"):
+            d["rebuild"] = {"state": "unknown", "text": unseen}
+        elif run_ is None:
+            d["rebuild"] = {"state": "none", "text": "None yet for this branch"}
         else:
             if run_["status"] != "completed":
                 state, text = "running", "Running"
@@ -1645,7 +1668,8 @@ class App:
                                                       "ok" if lf["ok"] else lf["text"])]
         gh = self.github.view(st) if st["ok"] else {}
         lines.append("GitHub: repo %s; pull request for this branch: %s; rebuild: %s; note: %s"
-                     % (gh.get("repo"), (gh.get("pr") or {}).get("number"), (gh.get("rebuild") or {}).get("text"), gh.get("error")))
+                     % (gh.get("repo"), (gh.get("pr") or {}).get("number") or gh.get("unseen"),
+                        (gh.get("rebuild") or {}).get("text"), gh.get("error")))
         ls = self.lean.status()
         lines += ["", "Lean: %s %s" % (ls["status"], ls["detail"])]
         if ls["stderr"]:

@@ -470,8 +470,14 @@
     return "";
   }
 
-  function onCursor(c) {
+  // The text beside Save.  It is drawn afresh whenever the cursor moves, and also when the panel
+  // itself puts another text into the editor: the editor does not report those as a move.
+  function showCursor(c) {
     $("cursorPos").textContent = "Line " + (c.line + 1) + ", column " + (c.col + 1) + symbolHint();
+  }
+
+  function onCursor(c) {
+    showCursor(c);
     if (S.file && S.file.lean && (!S.lastLean || !S.lastLean.goals || S.lastLean.goals.line !== c.line || S.lastLean.version !== S.version)) scheduleLean(120);
   }
 
@@ -492,6 +498,7 @@
     S.keepMine = null;
     if (same && keepCursor) S.editor.replaceText(f.text);
     else { S.editor.load(f.text, f.lean, f.editable); S.lastLean = null; }
+    showCursor(S.editor.cursor());
     setNote(null);
     try { localStorage.setItem("leanPanel.last." + (S.st ? S.st.project.root : ""), path); } catch (e) { /* ignore */ }
     renderFileBar(); renderFiles(); renderResults(); renderGoals(); renderMessages();

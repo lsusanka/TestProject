@@ -1,6 +1,6 @@
 # Lean panel
 
-One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.4, 25 December 2026. Written by Claude at Larry's request.
+One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.5, 25 December 2026. Written by Claude at Larry's request.
 
 It is a second, narrower front panel over the same two programs that VS Code drives: Git, which talks to GitHub, and Lean. VS Code does not need to be open. Close a file in VS Code before you edit it in the panel, so that two editors do not hold different versions.
 

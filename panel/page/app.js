@@ -554,11 +554,51 @@
     return false;
   }
 
+  // Has the open file vanished from disk?  (Another branch lacks it, or it was removed.)
+  function fileGone() {
+    const st = S.st, f = S.file;
+    return !!(st && f && st.file && st.file.path === f.path && !st.file.exists);
+  }
+
+  function goneNote() {
+    if (S.noteKind !== "gone") setNote("gone", "This file does not exist on disk any more (another branch, or it was removed). What you see is the last text the panel read.");
+  }
+
+  // The file to show when none is asked for: a changed Lean file, else one in a folder, else any.
+  function pickFile() {
+    const changed = S.files.find(f => f.lean && f.change);
+    const deep = S.files.find(f => f.lean && f.path.indexOf("/") >= 0);
+    return (changed || deep || S.files.find(f => f.lean) || S.files[0] || {}).path;
+  }
+
+  // The open file is gone and held no unsaved edits: open one that exists, and say so.
+  async function openInstead() {
+    if (S.replacing) return;
+    S.replacing = true;
+    const gone = S.file.path;
+    try {
+      await loadFiles();
+      renderFiles();
+      const next = pickFile();
+      if (!next || next === gone) { goneNote(); return; }
+      await loadFile(next, false);
+      setNote("instead", gone + " is not here any more (another branch, or it was removed). The panel opened " + next + " instead.",
+              [{ label: "Close", run: () => setNote(null) }]);
+    } catch (e) {
+      goneNote();
+    } finally {
+      S.replacing = false;
+    }
+  }
+
   function checkFileOnDisk() {
     const st = S.st, f = S.file;
     if (!st || !f || !st.file || st.file.path !== f.path || S.saving) return;
     if (!st.file.exists) {
-      if (S.noteKind !== "gone") setNote("gone", "This file does not exist on disk any more (another branch, or it was removed). What you see is the last text the panel read.");
+      // With unsaved edits the text in the editor is the only copy left: keep it and say so.
+      // Without them there is nothing to keep, and the panel shows a file that does exist.
+      if (S.dirty) goneNote();
+      else openInstead();
       return;
     }
     if (st.file.sha === f.sha || st.file.sha === S.keepMine) { if (S.noteKind === "gone" || S.noteKind === "changed") setNote(null); return; }
@@ -581,6 +621,7 @@
   async function runLean() {
     const f = S.file;
     if (!f || !f.lean || S.stopped) return;
+    if (fileGone()) return;                  // nothing to ask Lean about
     if (S.leanBusy) { S.leanAgain = true; return; }
     S.leanBusy = true;
     const v = S.version, line = S.editor.cursor().line, path = f.path;
@@ -590,7 +631,7 @@
     try { res = await api("/api/lean", body); } catch (e) { /* shown elsewhere */ }
     S.leanBusy = false;
     if (!S.file || S.file.path !== path) { if (S.file && S.file.lean) scheduleLean(0); return; }
-    if (!res) { scheduleLean(3000); return; }
+    if (!res) { if (!fileGone()) scheduleLean(3000); return; }
     S.leanView = res.lean || S.leanView;
     if (res.need_text) { S.leanSent = null; scheduleLean(0); return; }
     if (!res.stale) {
@@ -977,11 +1018,7 @@
     let first = null;
     try { first = localStorage.getItem("leanPanel.last." + (S.st ? S.st.project.root : "")); } catch (e) { /* ignore */ }
     const paths = S.files.map(f => f.path);
-    if (!first || paths.indexOf(first) < 0) {
-      const changed = S.files.find(f => f.lean && f.change);
-      const deep = S.files.find(f => f.lean && f.path.indexOf("/") >= 0);
-      first = (changed || deep || S.files.find(f => f.lean) || S.files[0] || {}).path;
-    }
+    if (!first || paths.indexOf(first) < 0) first = pickFile();
     if (first) { try { await loadFile(first, false); } catch (e) { notice(false, "Could not open " + first + ": " + e.message); } }
     poll();
   }

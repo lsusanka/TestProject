@@ -27,7 +27,7 @@ import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.4 (25 December 2026)"
+VERSION = "0.5 (25 December 2026)"
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE_DIR = os.path.join(HERE, "page")
 STANDARD_AXIOMS = ("propext", "Classical.choice", "Quot.sound")

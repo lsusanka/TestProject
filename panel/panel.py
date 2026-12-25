@@ -8,6 +8,7 @@ that page is pressed.  Every command it runs is shown on the page.
 Standard library only.  Python 3.8 or later.
 Start it with:   python3 panel/panel.py        (from the project folder)
 """
+import calendar
 import collections
 import hashlib
 import hmac
@@ -16,6 +17,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -27,7 +29,7 @@ import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.4 (25 December 2026)"
+VERSION = "0.6 (25 December 2026)"
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE_DIR = os.path.join(HERE, "page")
 STANDARD_AXIOMS = ("propext", "Classical.choice", "Quot.sound")
@@ -146,6 +148,58 @@ def sha1_text(data):
     return hashlib.sha1(data).hexdigest()
 
 
+def iso_epoch(text):
+    """GitHub's times, such as 2026-12-25T21:53:48Z, as seconds since 1970.  None when unreadable."""
+    try:
+        return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
+    except (TypeError, ValueError):
+        return None
+
+
+def span(seconds):
+    """A length of time in words: 45 s, 1 min 32 s, 2 h 5 min."""
+    s = int(round(max(0, seconds)))
+    if s < 60:
+        return "%d s" % s
+    if s < 3600:
+        return "%d min %d s" % (s // 60, s % 60)
+    return "%d h %d min" % (s // 3600, s % 3600 // 60)
+
+
+def kill_group(p):
+    """Stop a program together with the programs it started."""
+    try:
+        if os.name == "posix":
+            os.killpg(p.pid, signal.SIGKILL)
+        else:
+            p.kill()
+    except OSError:
+        pass
+
+
+def mathlib_phase(line):
+    """What a line of `lake exe cache get` says about its progress, in plain words.
+    Returns (text, percent or None), or None when the line says nothing about it."""
+    m = re.search(r"Downloaded: (\d+) file\(s\) \[attempted (\d+)/(\d+) = (\d+)%\]?(?:, (\d+) download)?", line)
+    if m:
+        lost = ", %s did not arrive" % m.group(5) if m.group(5) else ""
+        return ("Downloaded %s of %s files%s" % (m.group(1), m.group(3), lost), int(m.group(4)))
+    m = re.search(r"Attempting to download (\d+) file", line)
+    if m:
+        return ("Downloading %s files …" % m.group(1), 0)
+    if re.search(r"No files to download", line):
+        return ("Nothing to download: the files were fetched earlier", None)
+    if re.search(r"[Dd]ecompress|[Uu]npack", line):
+        return ("Unpacking the files …", None)
+    if re.search(r"Completed successfully", line):
+        return ("Finishing …", None)
+    if re.search(r"materializing|cloning|fetching revision|checking out revision", line):
+        return ("Copying Mathlib's source from GitHub …", None)
+    if re.search(r"\[\d+/\d+\] (Built|Building|Compiling|Linking|Replayed|Running)", line):
+        return ("Preparing …", None)
+    return None
+
+
 # --------------------------------------------------------------------------
 # Activity: what the panel did, with the exact commands and their answers
 # --------------------------------------------------------------------------
@@ -178,6 +232,8 @@ class Activity:
 # --------------------------------------------------------------------------
 # Git
 # --------------------------------------------------------------------------
+
+MATHLIB_SERVER = "https://cache.mathlib.org/"      # where `lake exe cache get` downloads from
 
 BLOCKING = ("merge", "rebase", "cherry-pick", "revert", "bisect", "conflict", "detached", "nogit", "locked")
 
@@ -915,12 +971,18 @@ class Lean:
 
     def status(self):
         c = self.client or self.pending_client
+        if self.app.fetch_state["running"] and self.state == "stopped":
+            return {"status": "waiting", "stderr": "",
+                    "detail": "Lean starts again by itself when Mathlib's compiled files are here."}
         return {"status": self.state, "detail": self.detail,
                 "stderr": redact("\n".join(list(c.stderr_tail)[-8:])) if c else ""}
 
     def ensure(self):
         """Start Lean's server in the background if it is not running.  True when ready."""
         with self.lock:
+            if self.app.fetch_state["running"]:
+                # Lean and the fetch would both write the packages' folder; one at a time.
+                return self.client is not None and self.client.alive()
             if self.client is not None and self.client.alive():
                 return True
             if self.starting is not None and self.starting.is_alive():
@@ -1321,6 +1383,8 @@ class GitHub:
                     d["runs"].append({"branch": w.get("head_branch"), "sha": w.get("head_sha"),
                                       "status": w.get("status"), "conclusion": w.get("conclusion"),
                                       "url": self._link(w.get("html_url")), "created": w.get("created_at"),
+                                      "started": w.get("run_started_at") or w.get("created_at"),
+                                      "updated": w.get("updated_at"),
                                       "name": w.get("name"), "event": w.get("event")})
             except (RuntimeError, ValueError) as e:
                 d["error"] = str(e)
@@ -1349,6 +1413,7 @@ class GitHub:
             d["compare_url"] = "%s/compare/%s...%s?expand=1" % (d["url"], quote(st.get("default") or "main"), quote(branch))
         if remote_sha is None and branch:
             remote_sha = self.app.git.rev("refs/remotes/origin/" + branch)
+        d["head"] = remote_sha[:7] if remote_sha else None      # this branch's newest change on GitHub
         run_ = None
         for w in d["runs"]:
             if remote_sha and w["sha"] == remote_sha:
@@ -1370,6 +1435,12 @@ class GitHub:
             else:
                 state, text = "other", (run_["conclusion"] or "unknown").replace("_", " ").capitalize()
             d["rebuild"] = {"state": state, "text": text, "url": run_["url"], "sha": run_["sha"][:7]}
+            # For the page's clock: when it began, and once it has ended, how long it took.
+            began, ended = iso_epoch(run_.get("started")), iso_epoch(run_.get("updated"))
+            if state == "running":
+                d["rebuild"]["started"] = began
+            elif began is not None and ended is not None and ended >= began:
+                d["rebuild"]["seconds"] = ended - began
         del d["runs"]
         return d
 
@@ -1389,6 +1460,8 @@ class App:
         self.action_lock = threading.Lock()
         self.busy = None
         self.errors = collections.deque(maxlen=20)
+        self.fetch_proc = None
+        self.fetch_state = {"running": False, "phase": "", "percent": None, "since": None, "result": None}
         self.git = Git(self)
         self.lean = Lean(self)
         self.github = GitHub(self)
@@ -1403,8 +1476,12 @@ class App:
 
     # ---- project facts -------------------------------------------------
 
-    def project_info(self):
-        info = {"name": self.name, "root": self.root, "toolchain": "", "mathlib": False, "mathlib_built": False}
+    def project_info(self, fetching=None):
+        """`fetching`: whether a fetch of Mathlib runs, when the caller has looked that up already."""
+        if fetching is None:
+            fetching = self.fetch_state["running"]
+        info = {"name": self.name, "root": self.root, "toolchain": "", "mathlib": False, "mathlib_built": False,
+                "mathlib_partial": False}
         try:
             with open(os.path.join(self.root, "lean-toolchain"), "r", encoding="utf-8") as f:
                 info["toolchain"] = f.read().strip()
@@ -1417,12 +1494,26 @@ class App:
         except (OSError, ValueError):
             pass
         if info["mathlib"]:
-            lib = os.path.join(self.root, ".lake", "packages", "mathlib", ".lake", "build", "lib")
-            try:
-                info["mathlib_built"] = os.path.isdir(lib) and bool(os.listdir(lib))
-            except OSError:
-                info["mathlib_built"] = False
+            cut_short = os.path.exists(self._mathlib_marker())
+            info["mathlib_partial"] = not fetching and cut_short
+            info["mathlib_built"] = not fetching and not cut_short and self._mathlib_files()
         return info
+
+    def _mathlib_marker(self):
+        """A note the panel leaves while it fetches Mathlib's compiled files.  One that is still
+        there when no fetch runs tells that a fetch was cut short."""
+        return os.path.join(self.root, ".lake", "panel-mathlib-fetch")
+
+    def _mathlib_files(self):
+        """Is anything of Mathlib's compiled files on this Mac?  That their folder holds something
+        does not tell: the program that fetches them is compiled into the same folder (as Cache)
+        before anything is downloaded.  So look for Mathlib's own files."""
+        lib = os.path.join(self.root, ".lake", "packages", "mathlib", ".lake", "build", "lib")
+        for d in (os.path.join(lib, "lean"), lib):
+            if os.path.isdir(os.path.join(d, "Mathlib")) or os.path.isfile(os.path.join(d, "Mathlib.olean")):
+                return True
+        return False
+
 
     def files(self, fresh=False):
         now = time.time()
@@ -1550,14 +1641,210 @@ class App:
             return self.act("Start a new branch", lambda rec: g.new_branch(rec, body.get("branch") or ""))
         if name == "build":
             return self.act("Check whole project", self.build)
+        if name == "mathlib":
+            return self.start_mathlib()
         return {"ok": False, "summary": "Unknown action."}
+
+    # ---- Mathlib's compiled files ----------------------------------------
+
+    MATHLIB_FREE_GB = 9        # what the files need on the disk, with a margin
+
+    def start_mathlib(self):
+        """Fetch Mathlib's compiled files (lake exe cache get).  This can take many minutes, so it
+        runs beside the page's requests; the page follows it through the state."""
+        info = self.project_info()
+        if not info["mathlib"]:
+            return {"ok": False, "summary": "This project does not use Mathlib, so there is nothing to fetch."}
+        if info["mathlib_built"]:
+            return {"ok": True, "summary": "Mathlib's compiled files are already on this Mac."}
+        try:
+            free = shutil.disk_usage(self.root).free / 1e9
+        except OSError:
+            free = None
+        if free is not None and free < self.MATHLIB_FREE_GB:
+            return {"ok": False, "summary": "Not started: Mathlib's compiled files take about 8 GB, and the panel wants "
+                                            "%d GB free before it begins. This disk has %.1f GB free."
+                                            % (self.MATHLIB_FREE_GB, free)}
+        if not self.action_lock.acquire(False):
+            return {"ok": False, "busy": True,
+                    "summary": "Still working on \"%s\". Wait for it to finish." % ((self.busy or {}).get("label") or "another action")}
+        self.busy = {"label": "Fetch Mathlib", "since": time.time()}
+        self.fetch_state.update(running=True, phase="Starting …", percent=None, since=time.time())
+        threading.Thread(target=self._mathlib_thread, daemon=True).start()
+        return {"ok": True, "started": True,
+                "summary": "Fetching Mathlib's compiled files. The yellow band shows how far it is."}
+
+    def _mathlib_thread(self):
+        rec, t0 = [], time.time()
+        try:
+            res = self.fetch_mathlib(rec)
+        except Exception as e:
+            self.errors.append(traceback.format_exc())
+            res = {"ok": False, "summary": "The panel itself failed while fetching Mathlib (%s: %s).%s"
+                   % (type(e).__name__, e, ASK_CLAUDE.replace(" Nothing has been changed.", ""))}
+        try:
+            self._files_cache = (0, None)
+            entry = self.activity.add("Fetch Mathlib", res.get("ok"), res.get("summary", ""), rec)
+            # The page learns of the end and of its outcome in one piece.
+            self.fetch_state.update(running=False, phase="", percent=None,
+                                    result={"ok": bool(res.get("ok")), "summary": redact(res.get("summary", "")),
+                                            "time": time.time(), "seconds": round(time.time() - t0), "entry": entry["id"]})
+        finally:
+            self.fetch_state["running"] = False
+            self.busy = None
+            self.action_lock.release()
+
+    def fetch_mathlib(self, rec):
+        t0 = time.time()
+        env = child_env()
+        # 1. Can the files' server be reached at all?  Asked first because the fetch itself tells
+        #    a refusal badly: it tries each of some nine thousand files several times, which can
+        #    take very long behind a firewall that lets the attempts hang.
+        self.fetch_state.update(phase="Asking whether Mathlib's server answers …")
+        probe = run(["curl", "-sS", "-m", "20", "-o", os.devnull, "-I", MATHLIB_SERVER], self.root, env=env, timeout=30)
+        rec.append(probe)
+        if probe["code"] != 0:
+            why = (probe["err"].strip().splitlines() or ["no answer"])[-1]
+            return {"ok": False, "summary":
+                    "Not started: the program curl did not reach Mathlib's server, cache.mathlib.org (%s). "
+                    "If a firewall runs on this Mac, allow curl to reach cache.mathlib.org, then press "
+                    "Fetch Mathlib again." % why}
+        # 2. While Lean starts it may be copying the packages' source from GitHub.  Let that finish,
+        #    then stop Lean: it must not look at Mathlib's folder while the folder is being filled.
+        while self.lean.state == "starting" and time.time() - t0 < 1800 and not self.stopping.is_set():
+            self.fetch_state.update(phase="Waiting for Lean to finish starting …")
+            time.sleep(0.3)
+        if self.stopping.is_set():
+            return {"ok": False, "summary": "Not started: the panel is stopping."}
+        self.lean.stop()
+        had = self._mathlib_files()            # some of it is here already: an earlier fetch was cut short
+        self.fetch_state.update(phase="Going on with the earlier fetch …" if had else "Starting …")
+        marker = self._mathlib_marker()
+        try:
+            os.makedirs(os.path.dirname(marker), exist_ok=True)
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("The Lean panel began to fetch Mathlib's compiled files at %s.\n"
+                        "This note is removed when the fetch has finished.\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+        except OSError:
+            pass
+
+        def unmark():
+            try:
+                os.remove(marker)
+            except OSError:
+                pass
+
+        # 3. The fetch.
+        t1 = time.time()
+        r = {"argv": ["lake", "exe", "cache", "get"], "shown": "lake exe cache get",
+             "code": None, "out": "", "err": "", "timed_out": False}
+        try:
+            p = subprocess.Popen(r["argv"], cwd=self.root, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 start_new_session=(os.name == "posix"))
+        except OSError as e:
+            unmark()
+            return {"ok": False, "summary": "Lean's program lake could not be started: %s" % e}
+        self.fetch_proc = p
+        killer = threading.Timer(3 * 3600, kill_group, [p])
+        killer.daemon = True
+        killer.start()
+
+        def watch():
+            # The fetch program holds back some of its lines until it ends (it does so whenever it
+            # does not write to a terminal).  When the files were downloaded on an earlier day it
+            # then says nothing for a minute.  That unpacking has begun shows on the disk.
+            while p.poll() is None:
+                if self.fetch_state["phase"] in ("Starting …", "Preparing …") and self._mathlib_files():
+                    self.fetch_state.update(phase="Unpacking the files …", percent=None)
+                time.sleep(1.0)
+
+        if not had:
+            threading.Thread(target=watch, daemon=True).start()
+        lines, buf = [], b""
+        try:
+            while True:
+                chunk = p.stdout.read1(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                parts = re.split(b"[\r\n]", buf)       # progress lines end in a carriage return
+                buf = parts.pop()
+                for raw in parts:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    # of a run of progress lines, keep the last one only
+                    if lines and line.startswith("Downloaded:") and lines[-1].startswith("Downloaded:"):
+                        lines[-1] = line
+                    else:
+                        lines.append(line)
+                    ph = mathlib_phase(line)
+                    if ph:
+                        self.fetch_state.update(phase=ph[0], percent=ph[1])
+        finally:
+            p.wait()
+            killer.cancel()
+            p.stdout.close()
+            self.fetch_proc = None
+        if buf.strip():
+            lines.append(buf.decode("utf-8", "replace").strip())
+        out = "\n".join(lines)
+        r["code"], r["out"], r["seconds"] = p.returncode, out, round(time.time() - t1, 1)
+        rec.append(r)
+
+        # 4. What came of it.  The command's exit code alone does not tell: files the server
+        #    lacks are only warned about.
+        have = self._mathlib_files()
+        m = re.search(r"Warning: (\d+) file\(s\) were not found in the cache", out)
+        missing = int(m.group(1)) if m else 0
+        m = re.search(r"Downloading (\d+) files failed", out) or re.search(r"(\d+) download\(s\) failed", out)
+        failed = int(m.group(1)) if m else 0
+        if (p.returncode == 0 and not missing and have) or not have:
+            unmark()               # complete, or nothing of Mathlib here: no half-filled folder to warn of
+        if self.stopping.is_set():
+            return {"ok": False, "summary": "The fetch of Mathlib's compiled files was stopped with the panel."}
+        if p.returncode == 0 and not missing and have:
+            return {"ok": True, "summary": "Mathlib's compiled files are on this Mac now (it took %s). "
+                                           "Lean starts again by itself." % span(time.time() - t0)}
+        again = " Press Fetch Mathlib again to fetch the rest; what has arrived is kept."
+        if "uses a different lean-toolchain" in out:
+            return {"ok": False, "summary": "Not fetched: the project's version of Lean (the file lean-toolchain) differs "
+                                            "from the one its Mathlib needs, so the compiled files would not fit."
+                                            + ASK_CLAUDE.replace(" Nothing has been changed.", "")}
+        if failed:
+            what = "%d of the files could not be downloaded." % failed if have else \
+                "Mathlib's compiled files could not be downloaded (%d attempts failed)." % failed
+            hint = (" If a firewall runs on this Mac, allow curl to reach cache.mathlib.org."
+                    if re.search(r"failed to connect|couldn.t connect|could not resolve|timed out|curl exit code", out.lower()) else "")
+            return {"ok": False, "summary": what + hint + (again if have else " The command's answer is under Show commands.")}
+        if missing:
+            if have:
+                return {"ok": False, "summary": "%d of Mathlib's compiled files did not arrive.%s" % (missing, again)}
+            return {"ok": False, "summary":
+                    "None of Mathlib's compiled files arrived: the server answers, but it does not hold the %d files "
+                    "this project asks for. That happens when the project asks for a state of Mathlib for which no "
+                    "compiled files are kept.%s" % (missing, ASK_CLAUDE.replace(" Nothing has been changed.", ""))}
+        if p.returncode == 0:
+            return {"ok": False, "summary": "The command finished without complaint, but Mathlib's compiled files are "
+                                            "not where they belong. The command's answer is under Show commands."
+                                            + ASK_CLAUDE.replace(" Nothing has been changed.", "")}
+        text, hint = out.lower(), ""
+        if re.search(r"could not resolve host|failed to connect|couldn.t connect|connection refused|"
+                     r"timed out|unable to access|bad file descriptor", text):
+            hint = (" The download did not get through. If a firewall runs on this Mac, allow the programs curl and git "
+                    "to reach cache.mathlib.org and github.com, then press Fetch Mathlib again.")
+        elif "no space left" in text:
+            hint = " The disk is full."
+        return {"ok": False, "summary": "Mathlib's compiled files could not be fetched.%s "
+                                        "The command's answer is under Show commands." % hint}
 
     def build(self, rec):
         info = self.project_info()
         if info["mathlib"] and not info["mathlib_built"]:
             return {"ok": False, "summary":
                     "Not started: this project uses Mathlib, and Mathlib's compiled files are not on this Mac yet. "
-                    "Building them here would take hours. Ask Claude how to fetch them (the command is lake exe cache get)."}
+                    "Building them here would take hours. Press Fetch Mathlib in the yellow band."}
         self.build_state.update(running=True, live="")
         t0 = time.time()
         r = {"argv": ["lake", "build"], "shown": "lake build", "code": None, "out": "", "err": "", "timed_out": False}
@@ -1605,8 +1892,12 @@ class App:
         # The time is taken before anything is read, so that the page can tell which of two
         # descriptions is the older one even when their answers arrive out of order.
         now = time.time()
+        # Read once, and in this order: the fetch may end while this description is put together,
+        # and the page must not be told half of the old state and half of the new one.
+        busy = self.busy
+        fetch = dict(self.fetch_state)
         st = self.git.status()
-        info = self.project_info()
+        info = self.project_info(fetching=fetch["running"])
         g = {"ok": st["ok"], "branch": st["branch"], "default": st.get("default"), "on_default": st.get("on_default"),
              "upstream": st["upstream"], "ahead": st["ahead"], "behind": st["behind"], "files": st["files"],
              "situation": st["situation"], "last_fetch": self.git.last_fetch, "identity": self.git.identity()}
@@ -1638,7 +1929,8 @@ class App:
         out = {"panel": {"version": VERSION, "python": platform.python_version(), "system": platform.platform()},
                "project": info, "git": g, "github": self.github.view(st, remote_sha) if st["ok"] else None,
                "lean": self.lean.status(), "build": {k: v for k, v in self.build_state.items()},
-               "busy": self.busy, "activity": self.activity.recent(12), "next": nxt, "now": now}
+               "mathlib": fetch,
+               "busy": busy, "activity": self.activity.recent(12), "next": nxt, "now": now}
         if file_path:
             try:
                 full = self._resolve(file_path)
@@ -1676,6 +1968,12 @@ class App:
             lines += ["Lean's own notes:", ls["stderr"]]
         b = self.build_state
         lines.append("Whole-project check: %s" % b["summary"])
+        if info["mathlib"]:
+            fs = self.fetch_state
+            lines.append("Mathlib's compiled files: %s%s" % (
+                "being fetched (%s)" % fs["phase"] if fs["running"] else "present" if info["mathlib_built"]
+                else "a fetch was cut short" if info["mathlib_partial"] else "not present",
+                "; last fetch by the panel: %s" % fs["result"]["summary"] if fs["result"] else ""))
         lines += ["", "Recent actions (oldest first):"]
         for e in self.activity.recent(8, include_quiet=True):
             lines.append("- %s  %s  [%s]  %s" % (time.strftime("%H:%M:%S", time.localtime(e["time"])), e["label"],
@@ -1751,6 +2049,9 @@ class App:
                 bp.kill()
             except OSError:
                 pass
+        fp = self.fetch_proc
+        if fp is not None and fp.poll() is None:
+            kill_group(fp)
         if self.httpd is not None:
             try:
                 self.httpd.shutdown()

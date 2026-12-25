@@ -42,6 +42,25 @@
     if (typeof url !== "string" || url.indexOf("https://") !== 0) return el("span", { text });
     return el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text });
   }
+  const nowS = () => Date.now() / 1000;
+  // A length of time in words: 45 s, 1 min 32 s, 2 h 5 min.
+  function span(seconds) {
+    const s = Math.round(Math.max(0, seconds));
+    if (s < 60) return s + " s";
+    if (s < 3600) return Math.floor(s / 60) + " min " + (s % 60) + " s";
+    return Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min";
+  }
+  // A running clock: 0:07, 1:32, 1:02:05.
+  function clockText(seconds) {
+    const s = Math.floor(Math.max(0, seconds)), m = Math.floor(s / 60) % 60, h = Math.floor(s / 3600);
+    const two = n => String(n).padStart(2, "0");
+    return h ? h + ":" + two(m) + ":" + two(s % 60) : m + ":" + two(s % 60);
+  }
+  // A clock that counts up from the moment `since` (seconds since 1970).  It is filled in and
+  // kept running by tick(); `from` hides it during the first seconds of a wait.
+  function clockEl(since, from) {
+    return el("span", { class: "clock", "data-since": String(Math.round(since * 10) / 10), "data-from": from ? String(from) : null });
+  }
 
   // ------------------------------------------------------------ state
 
@@ -50,6 +69,10 @@
     leanSent: null, leanBusy: false, leanAgain: false, leanTimer: null, leanView: null, lastLean: null,
     editor: null, abbr: {}, busy: false, down: false, stopped: false, notice: null, noticeTimer: null,
     showActivity: false, pollTimer: null, refreshing: null, noteKind: null, keepMine: null, loading: 0, rev: null,
+    // Waits and their ends (see "waits and their ends" below).
+    rebuildWait: null, rebuildHead: null, leanWait: null, fetching: false, fetchSeen: undefined, marks: {}, busyName: null,
+    titleNote: "", seenFor: 0, notify: false, chipsSig: null, bannerSig: null,
+    long: 5,          // seconds; a wait shorter than this ends without pulse, mark or notification
   };
 
   let KEY = null;
@@ -90,11 +113,13 @@
 
   // ------------------------------------------------------------ notices, toast, stopped
 
-  function notice(ok, text) {
+  // `stays`: the notice tells the end of a long wait, which may be read much later; it does
+  // not go away by itself.
+  function notice(ok, text, stays) {
     clearTimeout(S.noticeTimer);
     S.notice = text ? { ok, text } : null;
     renderNotice();
-    if (ok && text) S.noticeTimer = setTimeout(() => { S.notice = null; renderNotice(); }, 20000);
+    if (ok && text && !stays) S.noticeTimer = setTimeout(() => { S.notice = null; renderNotice(); }, 20000);
   }
   function renderNotice() {
     const n = $("notice");
@@ -129,6 +154,171 @@
     clear(document.body);
     document.body.style.display = "block";
     document.body.appendChild(el("div", { id: "stopped" }, el("h1", { text: "Lean panel" }), el("p", { text })));
+  }
+
+  // ------------------------------------------------------------ waits and their ends
+  //
+  // Some things take long enough to walk away from: GitHub's rebuild, Lean reading Mathlib,
+  // a check of the whole project, the fetch of Mathlib's compiled files.  While one of them
+  // runs, its box at the top shows a moving stripe and a clock.  When it ends, the box pulses
+  // and keeps the mark "new" until it is clicked, the band says what ended, and, if this page
+  // is not in front, the tab's title changes and (if switched on) the Mac shows a notification.
+
+  const away = () => document.hidden || !document.hasFocus();
+  function baseTitle() { return (S.st ? S.st.project.name + " · " : "") + "Lean panel"; }
+  function showTitle() { document.title = (S.titleNote ? S.titleNote + " · " : "") + baseTitle(); }
+
+  // After how long a band about an ended wait stays until it is closed by hand: when the wait was
+  // long enough to have walked away from, or the page was not in front when it ended.
+  const staysAfter = took => away() || took === undefined || took >= 20;
+
+  // A wait has ended.  e: { box, ok, text, short, took, band, stays }.  The caller draws the top afterwards.
+  function waitEnded(e) {
+    if (e.box) S.marks[e.box] = { at: Date.now(), ok: !!e.ok, took: e.took };
+    if (e.band !== false && e.text) notice(!!e.ok, e.text, e.stays || staysAfter(e.took));
+    if (!away()) return;
+    S.titleNote = (e.ok ? "✓ " : "✗ ") + e.short;
+    S.seenFor = 0;
+    showTitle();
+    sendNotification(e.text);
+  }
+  function clearMark(box) {
+    if (!S.marks[box]) return;
+    delete S.marks[box];
+    if (S.st) renderTop();
+  }
+
+  function sendNotification(text) {
+    if (!S.notify || !("Notification" in window) || Notification.permission !== "granted") return;
+    try {
+      const n = new Notification("Lean panel" + (S.st ? ": " + S.st.project.name : ""), { body: text });
+      n.onclick = () => { window.focus(); n.close(); };
+    } catch (e) { /* not every browser lets a page do this */ }
+  }
+  function renderNotify() {
+    const on = S.notify && "Notification" in window && Notification.permission === "granted";
+    $("notifyBtn").textContent = "Notifications: " + (on ? "on" : "off");
+  }
+  async function toggleNotify() {
+    if (!("Notification" in window)) return notice(false, "This browser does not let a page show notifications.");
+    if (S.notify && Notification.permission === "granted") {
+      S.notify = false;
+      try { localStorage.removeItem("leanPanel.notify"); } catch (e) { /* ignore */ }
+      renderNotify();
+      return notice(true, "Notifications are off. The boxes at the top, this band and the tab's title still tell when a wait has ended.");
+    }
+    let p = Notification.permission;
+    if (p === "default") {
+      try {
+        p = await new Promise(done => { const r = Notification.requestPermission(done); if (r && r.then) r.then(done, () => done("denied")); });
+      } catch (e) { p = "denied"; }
+    }
+    if (p !== "granted") {
+      renderNotify();
+      return notice(false, "The browser does not allow this page to show notifications. To change that, click the symbol at the left end of the address bar, allow notifications there, and press this button again.");
+    }
+    S.notify = true;
+    try { localStorage.setItem("leanPanel.notify", "1"); } catch (e) { /* ignore */ }
+    renderNotify();
+    try { new Notification("Lean panel", { body: "Notifications are on. This is how the end of a long wait is announced while this page is not in front." }); } catch (e) { /* ignore */ }
+    notice(true, "Notifications are on, and a sample was sent just now. If you saw none, your Mac is holding them back: open System Settings, then Notifications, then your browser's name, and allow them there.", true);
+  }
+
+  // Once a second: the clocks, the tab's title, and a wait that GitHub never took up.
+  function tick() {
+    if (S.stopped) return;
+    const now = nowS();
+    document.querySelectorAll(".clock[data-since]").forEach(n => {
+      const t = Math.max(0, now - Number(n.getAttribute("data-since")));
+      const text = t >= Number(n.getAttribute("data-from") || 0) ? clockText(t) : "";
+      if (n.textContent !== text) n.textContent = text;
+    });
+    if (S.titleNote) {
+      S.seenFor = away() ? 0 : S.seenFor + 1;
+      if (S.seenFor >= 4) { S.titleNote = ""; showTitle(); }
+    }
+    const w = S.rebuildWait;
+    if (w && !w.running && now - w.since > 300) { S.rebuildWait = null; if (S.st) renderTop(); }
+  }
+
+  // GitHub's rebuild of this branch's newest change: from sending, or from "Running", to its result.
+  function watchRebuild(st) {
+    const gh = st.github;
+    if (!gh) { S.rebuildWait = null; return; }
+    const rb = gh.rebuild || {}, head = gh.head || null;
+    let w = S.rebuildWait;
+    if (S.rebuildHead !== head) {                                // the box is about another change now:
+      S.rebuildHead = head;                                      // another branch, or a newer change
+      delete S.marks.rebuild;
+      w = S.rebuildWait = null;
+    }
+    if (rb.state === "running") {
+      if (!w) { w = S.rebuildWait = { head, since: nowS() }; delete S.marks.rebuild; }
+      w.running = true;
+      if (rb.started && rb.started < w.since && rb.started > nowS() - 6 * 3600) w.since = rb.started;
+    } else if (w && ["passed", "failed", "other"].indexOf(rb.state) >= 0) {
+      S.rebuildWait = null;
+      const ok = rb.state === "passed", known = rb.seconds !== undefined && rb.seconds !== null;
+      const how = ok ? "passed" : rb.state === "failed" ? "failed" : "ended (" + String(rb.text).toLowerCase() + ")";
+      waitEnded({ box: "rebuild", ok, took: known ? rb.seconds : undefined, stays: true,
+                  short: "Rebuild " + (ok ? "passed" : rb.state === "failed" ? "failed" : "ended"),
+                  text: "GitHub's rebuild of change " + rb.sha + " " + how + "." + (known ? " It took GitHub " + span(rb.seconds) + "." : "")
+                        + (ok ? "" : " Click \"" + rb.text + "\" in the box GitHub's rebuild to read GitHub's own account.") });
+    }
+  }
+
+  // The fetch of Mathlib's compiled files, started here or in another window of the panel.
+  // Its end is known by its outcome, not by having seen it run: a fetch that is refused at
+  // once (a firewall) is over before the page has looked a single time.
+  function watchFetch(st) {
+    const mf = st.mathlib || {}, r = mf.result || null, id = r ? r.time : null;
+    if (S.fetchSeen === undefined) {            // what happened before this page looked is no news
+      S.fetchSeen = id;
+      S.fetching = !!mf.running;
+      return;
+    }
+    if (mf.running) {
+      if (!S.fetching) {
+        S.fetching = true;
+        S.leanSent = null; S.lastLean = null;                  // Lean is stopped meanwhile
+        renderResults(); renderGoals(); renderMessages();
+      }
+      return;
+    }
+    if (!S.fetching && id === S.fetchSeen) return;
+    S.fetching = false;
+    S.fetchSeen = id;
+    const end = r || { ok: false, summary: "The fetch of Mathlib's compiled files ended, and the panel cannot tell how." };
+    waitEnded({ box: null, ok: end.ok, stays: true, text: end.summary, short: end.ok ? "Mathlib fetched" : "Mathlib not fetched" });
+    S.leanSent = null; S.lastLean = null;
+    renderResults(); renderGoals(); renderMessages();
+    if (S.file && S.file.lean) scheduleLean(100);
+  }
+
+  // Lean: from "Starting" or "Checking" to "Ready".  Typing starts the count afresh, so that
+  // only a check that kept you waiting is announced.
+  function watchLean() {
+    const ls = leanStatusText();
+    let w = S.leanWait;
+    if (ls.wait) {
+      if (!w) w = S.leanWait = { since: nowS(), version: S.version };
+      else if (w.version !== S.version) { w.version = S.version; w.since = nowS(); }
+      delete S.marks.lean;
+      return;
+    }
+    if (!w) return;
+    S.leanWait = null;
+    const took = nowS() - w.since;
+    if (took < S.long) return;
+    if (ls.text === "Ready" && S.file) {
+      const errors = ((S.lastLean && S.lastLean.messages) || []).filter(m => m.severity === 1).length;
+      waitEnded({ box: "lean", ok: !errors, took, short: errors ? "Lean: " + plural(errors, "error") : "Lean has checked",
+                  text: "Lean has checked " + S.file.path + " (it took " + span(took) + "). " + $("resultsSummary").textContent
+                        + (errors ? " Lean's messages hold " + plural(errors, "error") + "." : "") });
+    } else if (ls.tone === "bad") {
+      waitEnded({ box: "lean", ok: false, took, short: "Lean did not start",
+                  text: "Lean did not start. The reason is in the column at the right." });
+    }
   }
 
   // ------------------------------------------------------------ dialogs and menu
@@ -179,9 +369,18 @@
 
   // ------------------------------------------------------------ top of the page
 
-  function chip(label, value, sub, tone, title) {
-    const c = el("div", { class: "chip " + (tone || ""), title: title || null });
-    c.appendChild(el("div", { class: "k", text: label }));
+  // opt: { box, waiting }.  `box` names a box whose waits the page follows ("rebuild", "lean");
+  // such a box can carry the mark "new".  `waiting` draws the moving stripe.
+  function chip(label, value, sub, tone, title, opt) {
+    const o = opt || {}, mark = o.box ? S.marks[o.box] : null;
+    const pulsing = !!mark && Date.now() - mark.at < 2400;
+    const tip = (title || "") + (mark ? (title ? "\n" : "") + "Click this box to remove the mark \"new\"." : "");
+    const c = el("div", { class: "chip " + (tone || "") + (o.waiting ? " waiting" : "") + (mark ? " marked" : "") + (pulsing ? " ended" : ""),
+                          title: tip || null, "data-box": o.box || null, "data-ended": pulsing ? String(mark.at) : null });
+    if (mark) c.addEventListener("click", () => clearMark(o.box));
+    const k = el("div", { class: "k", text: label });
+    if (mark) k.appendChild(el("span", { class: "newmark", text: "new" }));
+    c.appendChild(k);
     const v = el("div", { class: "v" });
     if (typeof value === "string") v.textContent = value; else v.appendChild(value);
     c.appendChild(v);
@@ -193,17 +392,23 @@
     return c;
   }
 
+  const leanView = () => S.leanView || (S.st && S.st.lean) || { status: "stopped" };
+
+  // `wait` is set while Lean keeps you waiting ("start" or "check").
   function leanStatusText() {
-    const v = S.leanView || (S.st && S.st.lean) || { status: "stopped" };
+    const v = leanView();
     if (S.file && !S.file.lean) return { text: "Not a Lean file", tone: "" };
+    if (v.status === "waiting") return { text: "Waiting for Mathlib", tone: "", title: v.detail, note: "Starts again by itself" };
     if (v.status === "ready") {
-      if (S.lastLean && !S.lastLean.done) {
-        const line = S.lastLean.checking && S.lastLean.checking.line;
-        return { text: "Checking" + (line ? " from line " + line : "") + " …", tone: "accent" };
+      // "Ready" means that Lean has checked the text as it stands in the editor now.
+      const L = S.lastLean;
+      if (S.file && !fileGone() && (!L || !L.done || L.version !== S.version)) {
+        const line = L && !L.done && L.checking && L.checking.line;
+        return { text: "Checking" + (line ? " from line " + line : "") + " …", tone: "accent", wait: "check" };
       }
       return { text: "Ready", tone: "ok" };
     }
-    if (v.status === "starting") return { text: "Starting …", tone: "accent", title: v.stderr, note: leanStartNote(v.stderr) };
+    if (v.status === "starting") return { text: "Starting …", tone: "accent", title: v.stderr, note: leanStartNote(v.stderr), wait: "start" };
     if (v.status === "failed") return { text: "Did not start", tone: "bad", title: v.detail };
     return { text: "Not running", tone: "", title: v.detail };
   }
@@ -223,11 +428,12 @@
   function renderTop() {
     const st = S.st;
     if (!st) return;
+    watchLean();                      // may set a mark, the band and the tab's title; all drawn below
     const g = st.git, gh = st.github || {};
     $("projName").textContent = st.project.name;
-    document.title = st.project.name + " · Lean panel";
+    showTitle();
     $("branchBtn").textContent = (g.branch ? "Branch: " + g.branch : "No branch") + " ▾";
-    const chips = clear($("chips"));
+    const fresh = [];
 
     // Your Mac
     let tone = "ok", val = "Nothing waiting";
@@ -242,7 +448,7 @@
     } else if (S.dirty) {
       tone = "warn"; val = "Edits not saved yet";
     }
-    chips.appendChild(chip("Your Mac", val, S.dirty && (n || u) ? "and edits not saved yet" : "", tone));
+    fresh.push(chip("Your Mac", val, S.dirty && (n || u) ? "and edits not saved yet" : "", tone));
 
     // GitHub
     const lf = g.last_fetch || {};
@@ -254,56 +460,122 @@
     else if (g.behind > 0) { tone = "accent"; val = plural(g.behind, "new change") + " for you"; }
     else if (!g.on_github) val = "Branch not there yet";
     else { tone = "ok"; val = "Nothing new for you"; }
-    chips.appendChild(chip("GitHub", val, lf.time ? "Looked " + ago(lf.time, st.now) : "", tone, title));
+    fresh.push(chip("GitHub", val, lf.time ? "Looked " + ago(lf.time, st.now) : "", tone, title));
 
     // GitHub's rebuild
     const rb = gh.rebuild || { state: "none", text: "Not known" };
     const missed = gh.unseen === "Could not look";      // the reason is given in the left column
     tone = { passed: "ok", failed: "bad", running: "accent", unknown: missed ? "warn" : "" }[rb.state] || "";
-    chips.appendChild(chip("GitHub's rebuild", rb.url ? extLink(rb.text, rb.url) : rb.text,
-                           rb.sha ? "of change " + rb.sha : (missed && rb.state === "unknown" ? "Reason at the left, On GitHub" : ""), tone, gh.error || null));
+    const rw = S.rebuildWait;
+    let rsub = rb.sha ? "of change " + rb.sha : (missed && rb.state === "unknown" ? "Reason at the left, On GitHub" : "");
+    let rwaiting = false;
+    if (rb.state === "running") {
+      rwaiting = true;
+      rsub = el("span", null, rsub + " · ", clockEl(rw ? rw.since : st.now));
+    } else if (rw && !rw.running && rb.state === "none") {
+      rwaiting = true; tone = "accent";
+      rsub = el("span", null, "Sent ", clockEl(rw.since), " ago. GitHub has not begun yet.");
+    } else if (rb.seconds !== undefined && rb.seconds !== null) {
+      rsub += " · took " + span(rb.seconds);
+    }
+    fresh.push(chip("GitHub's rebuild", rb.url ? extLink(rb.text, rb.url) : rb.text, rsub, tone, gh.error || null,
+                    { box: "rebuild", waiting: rwaiting }));
 
     // Pull request
     if (gh.pr) {
-      chips.appendChild(chip("Pull request", extLink("#" + gh.pr.number + (gh.unseen ? ", open when last seen" : " open"), gh.pr.url), gh.pr.title, gh.unseen ? "warn" : "accent"));
+      fresh.push(chip("Pull request", extLink("#" + gh.pr.number + (gh.unseen ? ", open when last seen" : " open"), gh.pr.url), gh.pr.title, gh.unseen ? "warn" : "accent"));
     } else {
       const can = gh.compare_url && g.on_github && !g.on_default;
-      chips.appendChild(chip("Pull request", gh.unseen || "None for this branch", can ? extLink("Open one on GitHub", gh.compare_url) : "", missed ? "warn" : ""));
+      fresh.push(chip("Pull request", gh.unseen || "None for this branch", can ? extLink("Open one on GitHub", gh.compare_url) : "", missed ? "warn" : ""));
     }
 
     // Lean
     const ls = leanStatusText();
+    const b = st.build || {}, lm = S.marks.lean;
     let sub = null;
-    const b = st.build || {};
-    if (b.running) sub = "Whole project: checking …";
-    else if (b.time) sub = "Whole project: " + (b.ok ? "passed" : "failed") + " at " + clock(b.time);
     if (ls.tone === "bad" || ls.text === "Not running") {
       sub = el("span", null, el("a", { href: "#", text: "Start Lean again", onclick: e => { e.preventDefault(); restartLean(); } }));
+    } else if (b.running) {
+      sub = el("span", null, "Whole project: checking … ", clockEl((st.busy && st.busy.since) || st.now));
+    } else if (ls.wait) {
+      sub = el("span", null, ls.note ? ls.note + " " : "", clockEl(S.leanWait ? S.leanWait.since : nowS(), 2));
     } else if (ls.note) {
       sub = ls.note;
+    } else {
+      const parts = [];
+      if (b.time) parts.push("Whole project: " + (b.ok ? "passed" : "failed") + " at " + clock(b.time));
+      if (lm && lm.took !== undefined) parts.push("took " + span(lm.took));
+      sub = parts.join(" · ");
     }
-    chips.appendChild(chip("Lean", ls.text, sub, ls.tone, ls.title));
+    fresh.push(chip("Lean", ls.text, sub, ls.tone, ls.title, { box: "lean", waiting: !!ls.wait || !!b.running }));
+
+    // The boxes are put on the page only when something in them has changed.  So a click on a
+    // link inside one is never lost to a redraw, and the stripe and the pulse run on undisturbed.
+    const holder = el("div");
+    fresh.forEach(c => holder.appendChild(c));
+    const sig = holder.innerHTML;
+    if (sig !== S.chipsSig) {
+      S.chipsSig = sig;
+      const chips = clear($("chips")), ms = Date.now();
+      fresh.forEach(c => {
+        // A box drawn anew takes up the movement where the old one was.
+        if (c.classList.contains("waiting")) c.style.setProperty("--phase", (-(ms % 1600) / 1000) + "s");
+        if (c.classList.contains("ended")) c.style.setProperty("--pulse", (-(ms - Number(c.getAttribute("data-ended"))) / 1000) + "s");
+        chips.appendChild(c);
+      });
+      tick();
+    }
 
     // Buttons
     const busy = S.busy || !!st.busy;
     document.querySelectorAll("#buttons button[data-act]").forEach(btn => {
-      btn.className = (!busy && st.next === btn.getAttribute("data-act")) ? "primary" : "";
+      const a = btn.getAttribute("data-act");
+      btn.className = ((!busy && st.next === a) ? "primary" : "") + (S.busyName === a ? " working" : "");
       btn.disabled = busy;
     });
+    $("branchBtn").classList.toggle("working", S.busyName === "branch");
 
-    // Banner for situations the panel refuses to touch
+    // The band under the buttons: the fetch of Mathlib, a situation the panel refuses to
+    // touch, or Mathlib's compiled files missing.
     const ban = $("banner");
-    const info = st.project;
-    let text = "";
-    if (g.situation.code === "diverged") {
+    const info = st.project, mf = st.mathlib || {};
+    let text = "", kind = "";
+    if (mf.running) {
+      kind = "fetching";
+    } else if (g.situation.code === "diverged") {
       text = g.situation.text + " Press Get latest: the panel will offer to put your changes after GitHub's.";
     } else if (g.situation.code !== "ok") {
       text = g.situation.text + (g.situation.code === "gone" ? "" : " Press \"Copy report for Claude\" and paste the report into your chat.");
     } else if (info.mathlib && !info.mathlib_built) {
-      text = "This project uses Mathlib, and Mathlib's compiled files are not on this Mac yet. Lean cannot check files that use Mathlib until they are fetched. Ask Claude how (the command is lake exe cache get).";
+      kind = "mathlib";
+      text = info.mathlib_partial
+        ? "An earlier fetch of Mathlib's compiled files did not finish. Press Fetch Mathlib to go on with it; what was downloaded then is kept."
+        : "This project uses Mathlib, and Mathlib's compiled files are not on this Mac yet. Lean cannot check files that use Mathlib until they are fetched: about half a gigabyte to download, 7 GB on the disk, a few minutes.";
     }
-    ban.className = (g.situation.code === "diverged" || g.situation.code === "ok") ? "warn" : "";
-    if (text) { clear(ban).appendChild(el("div", { class: "text", text })); ban.hidden = false; } else ban.hidden = true;
+    const bsig = JSON.stringify([kind, text, busy, g.situation.code, mf.running ? [mf.phase, mf.percent, mf.since] : 0]);
+    if (bsig !== S.bannerSig) {
+      S.bannerSig = bsig;
+      clear(ban);
+      ban.className = (kind || g.situation.code === "diverged" || g.situation.code === "ok") ? "warn" : "";
+      if (kind === "fetching") {
+        const known = mf.percent !== undefined && mf.percent !== null;
+        const fill = el("div", { class: "fill" });
+        if (known) fill.style.width = Math.max(1, Math.min(100, mf.percent)) + "%";
+        ban.appendChild(el("div", { class: "text" },
+          el("div", null, "Fetching Mathlib's compiled files. ", el("span", { id: "mathlibPhase", text: mf.phase || "" }),
+             known ? " (" + mf.percent + "%)" : "", " · ", clockEl(mf.since || st.now)),
+          el("div", { class: "bar" + (known ? "" : " moving"), id: "mathlibBar" }, fill),
+          el("div", { class: "small", text: "You can read and edit meanwhile. Lean is stopped until this has finished, then starts again by itself. Quitting the panel stops the fetch." })));
+      } else if (text) {
+        ban.appendChild(el("div", { class: "text", text }));
+        if (kind === "mathlib") {
+          ban.appendChild(el("button", { type: "button", id: "mathlibBtn", class: busy ? "" : "primary", disabled: busy, text: "Fetch Mathlib",
+                                         title: "Fetches Mathlib's compiled files from Mathlib's own server.\nRuns: lake exe cache get", onclick: () => doAction("mathlib") }));
+        }
+      }
+      ban.hidden = !(text || kind === "fetching");
+      tick();
+    }
   }
 
   // ------------------------------------------------------------ left column
@@ -329,7 +601,7 @@
     const res = S.lastLean && S.lastLean.results;
     const sum = $("resultsSummary");
     if (!S.file || !S.file.lean) { sum.textContent = S.file ? "Not a Lean file." : ""; return; }
-    if (!res) { sum.textContent = "Waiting for Lean …"; return; }
+    if (!res) { sum.textContent = leanView().status === "waiting" ? "Lean is waiting for Mathlib's compiled files." : "Waiting for Lean …"; return; }
     box.className = (S.lastLean.done && S.lastLean.version === S.version) ? "" : "stale";
     const count = {};
     for (const r of res) count[r.status] = (count[r.status] || 0) + 1;
@@ -490,6 +762,7 @@
     // notice that the disk differs and ask.
     if (keepCursor && same0 && S.file && S.file.path === path && S.version !== v0) return;
     const same = S.file && S.file.path === path;
+    if (!same) delete S.marks.lean;          // that mark was about the file shown until now
     S.file = f;
     S.saved = f.text;
     S.dirty = false;
@@ -708,6 +981,10 @@
         box.appendChild(el("div", { class: "small muted", text: "In the box Lean at the top right, press Start Lean again. If it fails again, press Copy report for Claude and paste the report into your chat." }));
         return;
       }
+      if (v.status === "waiting") {
+        box.appendChild(el("div", { class: "small muted", text: "Lean is stopped while Mathlib's compiled files are fetched. It starts again by itself when they are here." }));
+        return;
+      }
       box.appendChild(el("div", { class: "small muted", text: "Waiting for Lean …" }));
       const note = v.status === "starting" ? leanStartNote(v.stderr) : "";
       if (note) box.appendChild(el("div", { class: "small muted", text: note }));
@@ -743,29 +1020,50 @@
 
   // ------------------------------------------------------------ actions
 
+  // Which button shows the moving stripe while an action runs, and what the action is called.
+  const BUTTON_OF = { get: "get", replay: "get", build: "build", record: "record", send: "send", undo: "undo", switch: "branch", newbranch: "branch" };
+  const NAME_OF = { get: "Get latest", replay: "Get latest", build: "Check whole project", record: "Record my change", send: "Send to GitHub",
+                    undo: "Undo my edits", switch: "Switch branch", newbranch: "New branch" };
+
   async function doAction(name, extra) {
     if (S.busy) return null;
     S.busy = true;
+    S.busyName = BUTTON_OF[name] || null;
     notice(true, "");
     renderTop();
     const body = Object.assign({ name, file: S.file ? S.file.path : null }, extra || {});
     $("lastText").textContent = "Working …";
-    const tick = setInterval(refresh, 1500);
+    const t0 = nowS();
+    const again = setInterval(refresh, 1500);
     let res = null;
     try {
       res = await api("/api/action", body);
     } catch (e) {
       notice(false, "The action did not run: " + e.message);
     }
-    clearInterval(tick);
+    clearInterval(again);
     S.busy = false;
+    S.busyName = null;
     if (res) {
+      const took = nowS() - t0, long = took >= S.long && !res.started && !res.busy;
       S.st = null;                       // the answer to an action is always the newest state
-      const shown = applyState(res.state);
-      notice(!!res.ok, res.summary || "");
-      await shown;
+      // The action's own words first: if the new state brings the end of a wait, that is said after.
+      notice(!!res.ok, res.summary || "", long && staysAfter(took));
+      await applyState(res.state);
       // Files may have changed under Lean's feet: let it look at the open file afresh.
       if (["get", "switch", "undo", "replay"].indexOf(name) >= 0 && S.file && S.file.lean) { S.leanSent = null; scheduleLean(50); }
+      // After sending, GitHub rebuilds the branch.  That wait begins now, before GitHub lists it.
+      const gh = S.st && S.st.github;
+      if (res.pushed && gh && !gh.unseen && gh.head && !S.rebuildWait && (gh.rebuild || {}).state === "none") {
+        S.rebuildWait = { head: gh.head, since: nowS(), sent: true };
+        delete S.marks.rebuild;
+      }
+      if (long) {
+        const build = name === "build";
+        waitEnded({ box: build ? "lean" : null, ok: !!res.ok, took, band: false, text: res.summary || "",
+                    short: build ? (res.ok ? "Whole project passes" : "Whole project fails") : (NAME_OF[name] || "Action") + (res.ok ? ": done" : ": not done") });
+      }
+      renderTop();
     } else {
       renderTop();
     }
@@ -927,6 +1225,11 @@
   }
 
   async function quit() {
+    if (S.st && S.st.mathlib && S.st.mathlib.running) {
+      const pick = await openDialog("Mathlib is still being fetched", el("p", { text: "Quitting the panel stops the fetch. What has been downloaded so far is kept: the next time, press Fetch Mathlib again and it goes on from there." }),
+        [{ label: "Cancel", value: null, primary: true }, { label: "Quit and stop the fetch", value: "quit" }]);
+      if (pick !== "quit") return;
+    }
     if (S.dirty) {
       const pick = await openDialog("Unsaved edits", el("p", { text: "You have edits in " + S.file.path + " that are not saved yet." }),
         [{ label: "Cancel", value: null }, { label: "Quit without saving", value: "quit" }, { label: "Save, then quit", value: "save", primary: true }]);
@@ -953,6 +1256,8 @@
     const changed = !S.st || JSON.stringify(st.git.files) !== JSON.stringify(S.st.git.files) || st.git.branch !== S.st.git.branch;
     S.st = st;
     if (!S.leanBusy && st.lean) S.leanView = st.lean;
+    watchRebuild(st);
+    watchFetch(st);
     renderAll();
     if (!(S.lastLean && S.lastLean.goals)) renderGoals();   // until Lean is ready, that column says why
     checkFileOnDisk();
@@ -974,10 +1279,13 @@
     try { await S.refreshing; } finally { S.refreshing = null; }
   }
 
+  // A page that is not shown asks less often, except while something is awaited: the end of a
+  // wait is what such a page is there to tell.
   function poll() {
     clearTimeout(S.pollTimer);
     if (S.stopped) return;
-    refresh().then(() => { S.pollTimer = setTimeout(poll, document.hidden ? 8000 : 2500); });
+    const awaited = !!S.rebuildWait || S.fetching || !!(S.st && S.st.busy);
+    refresh().then(() => { S.pollTimer = setTimeout(poll, document.hidden && !awaited ? 8000 : 2500); });
   }
 
   function beforeUnload(e) {
@@ -1010,6 +1318,10 @@
     $("reportBtn").addEventListener("click", copyReport);
     $("quitBtn").addEventListener("click", quit);
     $("activityBtn").addEventListener("click", () => { S.showActivity = !S.showActivity; renderActivity(); });
+    $("notifyBtn").addEventListener("click", toggleNotify);
+    try { S.notify = localStorage.getItem("leanPanel.notify") === "1"; } catch (e) { /* ignore */ }
+    renderNotify();
+    setInterval(tick, 1000);
     window.addEventListener("beforeunload", beforeUnload);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
     await refresh();

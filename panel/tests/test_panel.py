@@ -416,13 +416,22 @@ class ProjectTests(unittest.TestCase):
         self.assertTrue(self.app.lean._mathlib_missing())
         r = self.app.do_action({"name": "build"})
         self.assertFalse(r["ok"])
-        self.assertIn("lake exe cache get", r["summary"])
+        self.assertIn("Fetch Mathlib", r["summary"])
         self.assertEqual(r["state"]["activity"][-1]["commands"], [])      # nothing was run
         lib = os.path.join(self.sb.work, ".lake", "packages", "mathlib", ".lake", "build", "lib")
-        os.makedirs(lib)
-        open(os.path.join(lib, "Mathlib.olean"), "w").close()
+        # The program that fetches the files is compiled into the same folder first.  A fetch that
+        # then downloads nothing (a firewall) leaves only that; Mathlib is not here for it.
+        os.makedirs(os.path.join(lib, "lean", "Cache"))
+        open(os.path.join(lib, "lean", "Cache", "Cli.olean"), "w").close()
+        self.assertFalse(self.app.project_info()["mathlib_built"])
+        self.assertTrue(self.app.lean._mathlib_missing())
+        open(os.path.join(lib, "lean", "Mathlib.olean"), "w").close()
         self.assertTrue(self.app.project_info()["mathlib_built"])
         self.assertFalse(self.app.lean._mathlib_missing())
+        # a fetch that was cut short leaves the panel's note behind: not counted as complete
+        open(self.app._mathlib_marker(), "w").close()
+        info = self.app.project_info()
+        self.assertEqual((info["mathlib_built"], info["mathlib_partial"]), (False, True))
 
     def test_hidden_folders_are_not_listed(self):
         os.makedirs(os.path.join(self.sb.work, ".github", "workflows"))
@@ -449,6 +458,256 @@ class ProjectTests(unittest.TestCase):
         finally:
             for k, v in old.items():
                 os.environ[k] = v
+
+
+FAKE_LAKE = r"""#!/bin/sh
+# Stand-in for lake in the panel's tests.  It prints what `lake exe cache get` prints
+# (lines copied from real runs) and leaves the same folders behind.
+if [ "$1 $2 $3" != "exe cache get" ]; then echo "stand-in lake: unexpected $*" >&2; exit 64; fi
+lib=.lake/packages/mathlib/.lake/build/lib/lean
+mkdir -p "$lib/Cache"; : > "$lib/Cache/Cli.olean"
+if [ "$FAKE_FETCH" = "silent" ]; then
+  # As when the files were downloaded on an earlier day: the program unpacks them, and what it
+  # has to say arrives only at its end.
+  sleep 0.3; mkdir -p "$lib/Mathlib"; sleep 2.5; : > "$lib/Mathlib.olean"
+  echo "Decompressing 9031 already-cached file(s)"; echo "No files to download"
+  echo "Decompressed 9031 already-cached file(s)"; echo "Completed successfully in 2800 ms!"; exit 0
+fi
+echo "info: mathlib: checking out revision '56a005855e'"
+echo "[43/43] Built cache:exe (1.4s)"
+echo "Current branch: HEAD"
+echo "Using cache from origin: (some leanprover-community/mathlib4)"
+echo "Attempting to download 9031 file(s) from leanprover-community/mathlib4 cache at https://cache.mathlib.org/mathlib4-master"
+case "$FAKE_FETCH" in
+  refused)
+    printf 'Downloaded: 0 file(s) [attempted 1/9031 = 0%%], 1 download failed'
+    echo "/x/932e03bb02a060c1.ltar.6737.part: Transfer failed (error code: 0) (curl exit code: 7): Failed to connect to cache.mathlib.org port 443 after 0 ms: Couldn't connect to server"
+    echo "Decompressed 0 file(s)"; echo "9031 download(s) failed"; echo "Downloading 9031 files failed"; exit 1 ;;
+  absent)
+    echo "Warning: 9031 file(s) were not found in the cache."
+    echo "This usually means that your local checkout of mathlib4 has diverged from upstream."
+    echo "Decompressed 0 file(s)"; echo "No cache files to decompress"; exit 0 ;;
+  partial)
+    printf 'Downloaded: 8994 file(s) [attempted 9031/9031 = 100%%], 37 downloads failed\r'
+    mkdir -p "$lib/Mathlib"; : > "$lib/Mathlib/Init.olean"
+    echo "Decompressed 8994 file(s)"; echo "37 download(s) failed"; echo "Downloading 37 files failed"; exit 1 ;;
+  hang)
+    printf 'Downloaded: 51 file(s) [attempted 51/9031 = 0%%, 11832 KB/s]\r'
+    mkdir -p "$lib/Mathlib"; : > "$lib/Mathlib/Init.olean"
+    ( while :; do echo beat >> "$FAKE_BEAT"; sleep 0.1; done ) &
+    wait; exit 1 ;;
+esac
+pause="${FAKE_PAUSE:-0.5}"
+printf 'Downloaded: 51 file(s) [attempted 51/9031 = 0%%, 11832 KB/s]\r'
+sleep "$pause"
+printf 'Downloaded: 4000 file(s) [attempted 4000/9031 = 44%%, 386 KB/s]\r'
+sleep "$pause"
+printf 'Downloaded: 9031 file(s) [attempted 9031/9031 = 100%%, 359 KB/s]\n'
+echo "Still decompressing downloaded files..."
+sleep "$pause"
+mkdir -p "$lib/Mathlib"; : > "$lib/Mathlib.olean"; : > "$lib/Mathlib/Init.olean"
+echo "Decompressed 9031 file(s)"
+echo "Already decompressed 9031 file(s)"
+"""
+
+FAKE_CURL = r"""#!/bin/sh
+# Stand-in for curl in the panel's tests: Mathlib's server answers, or is refused.
+if [ "$FAKE_CURL" = "refused" ]; then
+  echo "curl: (7) Failed to connect to cache.mathlib.org port 443 after 2 ms: Couldn't connect to server" >&2; exit 7
+fi
+exit 0
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "the stand-ins are shell scripts")
+class MathlibFetchTests(unittest.TestCase):
+    """The Fetch Mathlib button.  Stand-ins take the place of lake and curl, so nothing is downloaded."""
+
+    def setUp(self):
+        self.sb = Sandbox(with_project=False)
+        self.sb.write("lake-manifest.json", json.dumps({"packages": [{"name": "mathlib"}]}))
+        self.bin = os.path.join(self.sb.tmp, "bin")
+        os.mkdir(self.bin)
+        for name, text in (("lake", FAKE_LAKE), ("curl", FAKE_CURL)):
+            with open(os.path.join(self.bin, name), "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(os.path.join(self.bin, name), 0o755)
+        self.old = {k: os.environ.get(k) for k in ("PATH", "HOME", "FAKE_FETCH", "FAKE_CURL", "FAKE_BEAT", "FAKE_PAUSE")}
+        os.environ.update({"PATH": self.bin + os.pathsep + "/usr/bin:/bin", "HOME": self.sb.home})
+        for k in ("FAKE_FETCH", "FAKE_CURL", "FAKE_BEAT", "FAKE_PAUSE"):
+            os.environ.pop(k, None)
+        self.app = panel.App(self.sb.work)
+        self.app.MATHLIB_FREE_GB = 0                      # the tests do not depend on this machine's disk
+
+    def tearDown(self):
+        self.app.shutdown()
+        for k, v in self.old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.sb.close()
+
+    def fetch(self, seen=None, timeout=30):
+        """Press the button and wait for the end.  `seen` collects what the page would be shown on the way."""
+        r = self.app.do_action({"name": "mathlib"})
+        if not r.get("started"):
+            return r
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            m = self.app.state()["mathlib"]
+            if seen is not None and m["running"]:
+                seen.append((m["phase"], m["percent"]))
+            if not m["running"]:
+                return m["result"]
+            time.sleep(0.05)
+        self.fail("the fetch did not end")
+
+    def test_fetch_from_start_to_end(self):
+        st = self.app.state()
+        self.assertEqual((st["project"]["mathlib"], st["project"]["mathlib_built"]), (True, False))
+        self.assertFalse(st["mathlib"]["running"])
+        r = self.app.do_action({"name": "mathlib"})
+        self.assertTrue(r["ok"] and r["started"], r)
+        self.assertTrue(r["state"]["mathlib"]["running"])
+        self.assertEqual(r["state"]["busy"]["label"], "Fetch Mathlib")
+        # while it runs: no second fetch, no other action, and Lean keeps away from the folder
+        again = self.app.do_action({"name": "mathlib"})
+        self.assertTrue(again.get("busy"), again)
+        self.assertIn("Fetch Mathlib", self.app.do_action({"name": "get"})["summary"])
+        self.assertFalse(self.app.lean.ensure())
+        self.assertEqual(self.app.lean.status()["status"], "waiting")
+        self.assertFalse(self.app.project_info()["mathlib_built"])
+        seen, deadline = [], time.time() + 30
+        while self.app.state()["mathlib"]["running"]:
+            m = self.app.state()["mathlib"]
+            if m["running"]:
+                seen.append((m["phase"], m["percent"]))
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.05)
+        st = self.app.state()
+        res = st["mathlib"]["result"]
+        self.assertTrue(res["ok"], res)
+        self.assertIn("on this Mac now", res["summary"])
+        self.assertTrue(st["project"]["mathlib_built"])
+        self.assertFalse(st["project"]["mathlib_partial"])
+        self.assertIsNone(st["busy"])
+        self.assertFalse(os.path.exists(self.app._mathlib_marker()))
+        percents = [p for _, p in seen if p is not None]
+        self.assertEqual(percents, sorted(percents))
+        self.assertTrue(any(ph.startswith("Downloaded") for ph, _ in seen), seen)
+        self.assertIn("Unpacking the files …", [ph for ph, _ in seen])
+        entry = st["activity"][-1]
+        self.assertEqual((entry["label"], entry["ok"]), ("Fetch Mathlib", True))
+        self.assertEqual([c["cmd"].split()[0] for c in entry["commands"]], ["curl", "lake"])
+        self.assertEqual(entry["commands"][1]["cmd"], "lake exe cache get")
+        out = entry["commands"][1]["output"]
+        self.assertEqual(out.count("Downloaded:"), 1)                 # of the progress lines only the last is kept
+        self.assertIn("Decompressed 9031 file(s)", out)
+        # Lean may start again, and a second press finds nothing to do
+        self.assertNotEqual(self.app.lean.status()["status"], "waiting")
+        self.assertIn("already", self.app.do_action({"name": "mathlib"})["summary"])
+        self.assertIn("Mathlib's compiled files: present", self.app.report())
+
+    def test_server_not_reached_is_told_before_anything_runs(self):
+        os.environ["FAKE_CURL"] = "refused"
+        res = self.fetch()
+        self.assertFalse(res["ok"])
+        self.assertIn("cache.mathlib.org", res["summary"])
+        self.assertIn("firewall", res["summary"])
+        self.assertIn("Couldn't connect to server", res["summary"])
+        entry = self.app.state()["activity"][-1]
+        self.assertEqual(len(entry["commands"]), 1)                   # lake was not run at all
+        self.assertFalse(os.path.exists(os.path.join(self.sb.work, ".lake")))
+        info = self.app.project_info()
+        self.assertEqual((info["mathlib_built"], info["mathlib_partial"]), (False, False))
+
+    def test_downloads_refused_midway(self):
+        os.environ["FAKE_FETCH"] = "refused"
+        res = self.fetch()
+        self.assertFalse(res["ok"])
+        self.assertIn("could not be downloaded", res["summary"])
+        self.assertIn("firewall", res["summary"])
+        info = self.app.project_info()                    # the fetching program was compiled; Mathlib is not here
+        self.assertEqual((info["mathlib_built"], info["mathlib_partial"]), (False, False))
+
+    def test_server_lacks_the_files(self):
+        os.environ["FAKE_FETCH"] = "absent"               # the command itself ends without complaint
+        res = self.fetch()
+        self.assertFalse(res["ok"])
+        self.assertIn("None of Mathlib's compiled files arrived", res["summary"])
+        self.assertFalse(self.app.project_info()["mathlib_built"])
+
+    def test_partial_fetch_is_not_taken_for_complete(self):
+        os.environ["FAKE_FETCH"] = "partial"
+        res = self.fetch()
+        self.assertFalse(res["ok"])
+        self.assertIn("37 of the files could not be downloaded", res["summary"])
+        self.assertIn("Press Fetch Mathlib again", res["summary"])
+        info = self.app.project_info()                    # some of Mathlib is there: Lean must not build the rest
+        self.assertEqual((info["mathlib_built"], info["mathlib_partial"]), (False, True))
+        self.assertTrue(self.app.lean._mathlib_missing())
+        self.assertIn("cut short", self.app.report())
+        os.environ.pop("FAKE_FETCH")
+        res = self.fetch()                                # pressed again, it goes through
+        self.assertTrue(res["ok"], res)
+        info = self.app.project_info()
+        self.assertEqual((info["mathlib_built"], info["mathlib_partial"]), (True, False))
+
+    def test_unpacking_is_shown_even_when_the_program_says_nothing(self):
+        os.environ["FAKE_FETCH"] = "silent"
+        seen = []
+        res = self.fetch(seen)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("Unpacking the files …", [ph for ph, _ in seen])
+
+    def test_quitting_stops_the_fetch(self):
+        beat = os.path.join(self.sb.tmp, "beat")          # a program started by the stand-in writes here while it lives
+        os.environ.update({"FAKE_FETCH": "hang", "FAKE_BEAT": beat})
+        self.assertTrue(self.app.do_action({"name": "mathlib"})["started"])
+        deadline = time.time() + 20
+        while not os.path.exists(beat) or not os.path.getsize(beat):
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.05)
+        self.app.shutdown()
+        deadline = time.time() + 10
+        while self.app.fetch_state["running"]:
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.05)
+        time.sleep(0.3)
+        size = os.path.getsize(beat)
+        time.sleep(0.6)
+        self.assertEqual(os.path.getsize(beat), size)     # the programs that lake had started are gone too
+        self.assertTrue(os.path.exists(self.app._mathlib_marker()))   # and the half-filled folder is known as such
+        self.assertIn("stopped with the panel", self.app.fetch_state["result"]["summary"])
+
+    def test_refused_when_the_disk_is_too_full(self):
+        self.app.MATHLIB_FREE_GB = 10 ** 9
+        r = self.app.do_action({"name": "mathlib"})
+        self.assertFalse(r["ok"])
+        self.assertNotIn("started", r)
+        self.assertRegex(r["summary"], r"This disk has [0-9.]+ GB free\.$")
+        self.assertFalse(r["state"]["mathlib"]["running"])
+        self.assertFalse(os.path.exists(os.path.join(self.sb.work, ".lake")))
+
+    def test_not_a_mathlib_project(self):
+        self.sb.write("lake-manifest.json", json.dumps({"packages": []}))
+        r = self.app.do_action({"name": "mathlib"})
+        self.assertFalse(r["ok"])
+        self.assertIn("does not use Mathlib", r["summary"])
+
+    def test_words_for_the_progress(self):
+        self.assertEqual(panel.mathlib_phase("Downloaded: 1372 file(s) [attempted 1372/9031 = 15%, 6138 KB/s]"),
+                         ("Downloaded 1372 of 9031 files", 15))
+        self.assertEqual(panel.mathlib_phase("Downloaded: 8000 file(s) [attempted 8037/9031 = 88%], 37 downloads failed"),
+                         ("Downloaded 8000 of 9031 files, 37 did not arrive", 88))
+        self.assertEqual(panel.mathlib_phase("Attempting to download 9031 file(s) from x cache at y")[1], 0)
+        self.assertEqual(panel.mathlib_phase("Still decompressing downloaded files...")[0], "Unpacking the files …")
+        self.assertIsNone(panel.mathlib_phase("Current branch: HEAD"))
+        self.assertEqual([panel.span(x) for x in (0.4, 45, 92, 3600, 7500)], ["0 s", "45 s", "1 min 32 s", "1 h 0 min", "2 h 5 min"])
+        self.assertEqual(panel.iso_epoch("1970-01-02T00:00:10Z"), 86410)
+        self.assertIsNone(panel.iso_epoch(None))
+        self.assertIsNone(panel.iso_epoch("yesterday"))
 
 
 class RefusingServer(http.server.BaseHTTPRequestHandler):
@@ -550,9 +809,10 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
             runs = [{"head_branch": "work-1", "head_sha": FakeGitHub.sha, "status": "completed",
                      "conclusion": {"normal": "success", "failed": "failure"}.get(FakeGitHub.mode, "success"),
                      "html_url": "https://github.com/o/r/actions/runs/1", "created_at": "2026-12-19T00:00:00Z",
+                     "run_started_at": "2026-12-19T00:00:02Z", "updated_at": "2026-12-19T00:01:34Z",
                      "name": "Lean build", "event": "push"}]
             if FakeGitHub.mode == "running":
-                runs[0].update(status="in_progress", conclusion=None)
+                runs[0].update(status="in_progress", conclusion=None, updated_at="2026-12-19T00:00:20Z")
             return self.reply(200, {"workflow_runs": runs})
         return self.reply(404, {})
 
@@ -609,10 +869,17 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual((v["pr"]["number"], v["pr"]["url"]), (7, "https://github.com/o/r/pull/7"))
         self.assertEqual(v["rebuild"]["state"], "passed")
         self.assertEqual(v["compare_url"], "https://github.com/o/r/compare/main...work-1?expand=1")
+        # for the page's clock: how long GitHub took, and which change the box is about
+        self.assertEqual(v["rebuild"]["seconds"], 92)
+        self.assertNotIn("started", v["rebuild"])
+        self.assertEqual(v["head"], FakeGitHub.sha[:7])
         FakeGitHub.mode = "failed"
         self.assertEqual(self.view()["rebuild"]["state"], "failed")
         FakeGitHub.mode = "running"
-        self.assertEqual(self.view()["rebuild"]["state"], "running")
+        v = self.view()
+        self.assertEqual(v["rebuild"]["state"], "running")
+        self.assertEqual(v["rebuild"]["started"], panel.iso_epoch("2026-12-19T00:00:02Z"))
+        self.assertNotIn("seconds", v["rebuild"])
         # a commit GitHub has not rebuilt
         FakeGitHub.sha = "0" * 40
         self.assertEqual(self.view()["rebuild"]["state"], "none")

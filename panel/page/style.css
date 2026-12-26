@@ -61,6 +61,45 @@ input[type=text] {
 .chip.bad { background: var(--bad-bg); } .chip.bad .v { color: var(--bad); }
 .chip.accent { background: var(--accent-bg); } .chip.accent .v { color: var(--accent); }
 .chip a { color: inherit; }
+
+/* Waiting and its end.  A moving stripe means "this is still going on"; a box that pulses
+   and then carries the mark "new" means "this has ended since you last looked". */
+.chip { position: relative; --ring: var(--muted); }
+.chip.ok { --ring: var(--ok); } .chip.warn { --ring: var(--warn); }
+.chip.bad { --ring: var(--bad); } .chip.accent { --ring: var(--accent); }
+.chip.waiting::after, button.working::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 4px; border-radius: 0 0 7px 7px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent) no-repeat rgba(127, 127, 127, 0.22);
+  background-size: 45% 100%;
+  animation: slide 1.6s linear infinite; animation-delay: var(--phase, 0s);
+}
+@keyframes slide { from { background-position: -82% 0; } to { background-position: 182% 0; } }
+button.working { position: relative; overflow: hidden; }
+button.working[disabled] { opacity: 0.85; }
+.chip.marked { border-color: var(--ring); cursor: pointer; }
+.chip.ended { animation: pulse 0.8s ease-out 3; animation-delay: var(--pulse, 0s); }
+@keyframes pulse {
+  0% { box-shadow: 0 0 0 0 var(--ring); }
+  70% { box-shadow: 0 0 0 9px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+.newmark {
+  font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; border-radius: 5px;
+  padding: 0 5px; margin-left: 6px; background: var(--ring); color: var(--panel);
+}
+.clock { font-variant-numeric: tabular-nums; }
+#banner button { flex: none; }
+#banner .bar { height: 6px; border-radius: 3px; background: rgba(127, 127, 127, 0.3); margin: 6px 0 4px; max-width: 560px; position: relative; overflow: hidden; }
+#banner .bar .fill { height: 100%; border-radius: 3px; background: currentColor; width: 0; }
+#banner .bar.moving .fill { position: absolute; width: 30%; animation: sweep 1.4s ease-in-out infinite alternate; }
+@keyframes sweep { from { left: 0; } to { left: 70%; } }
+@media (prefers-reduced-motion: reduce) {
+  .chip.waiting::after, button.working::after {
+    animation: none; background: repeating-linear-gradient(90deg, var(--accent) 0 8px, transparent 8px 16px);
+  }
+  .chip.ended { animation: none; }
+  #banner .bar.moving .fill { animation: none; width: 100%; opacity: 0.45; }
+}
 #banner, #notice { margin-top: 8px; border-radius: 8px; padding: 8px 12px; display: flex; gap: 10px; align-items: flex-start; }
 #banner { background: var(--bad-bg); color: var(--bad); }
 #banner.warn { background: var(--warn-bg); color: var(--warn); }

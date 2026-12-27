@@ -1180,7 +1180,7 @@
       const took = nowS() - t0, long = took >= S.long && !res.started && !res.busy;
       S.st = null;                       // the answer to an action is always the newest state
       // The action's own words first: if the new state brings the end of a wait, that is said after.
-      notice(!!res.ok, res.summary || "", long && staysAfter(took));
+      notice(!!res.ok, res.summary || "", !!res.stays || (long && staysAfter(took)));
       await applyState(res.state);
       // Files may have changed under Lean's feet: let it look at the open file afresh.
       if (["get", "switch", "undo", "replay"].indexOf(name) >= 0 && S.file && S.file.lean) { S.leanSent = null; scheduleLean(50); }
@@ -1378,8 +1378,20 @@
     try { S.files = (await api("/api/files")).files; } catch (e) { /* shown elsewhere */ }
   }
 
+  // Bottom row: which version of the panel is running, and whether a newer one has come to the Mac
+  // meanwhile (by Get latest, or with another branch).  The running program stays what it was.
+  function renderVersion() {
+    const p = (S.st && S.st.panel) || {};
+    const text = p.version ? "Lean panel " + p.version : "";
+    if ($("panelVersion").textContent !== text) $("panelVersion").textContent = text;
+    const newer = p.newer ? "Version " + String(p.newer).split(" ")[0] + " is on your Mac: click Quit, then start the panel again" : "";
+    const n = $("panelNewer");
+    if (n.textContent !== newer) n.textContent = newer;
+    n.hidden = !newer;
+  }
+
   function renderAll() {
-    renderTop(); renderFiles(); renderGithub(); renderActivity(); renderFileBar(); renderNotice();
+    renderTop(); renderFiles(); renderGithub(); renderActivity(); renderFileBar(); renderNotice(); renderVersion();
   }
 
   // Take a description of the state from the panel's program, unless a newer one is already shown.

@@ -163,8 +163,12 @@ aside section { margin-bottom: 16px; }
 
 /* ---------- bottom ---------- */
 #activity { background: var(--panel); border-top: 1px solid var(--line); padding: 6px 12px; }
-#lastAction { display: flex; align-items: center; gap: 10px; }
-#lastText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+/* One line where there is room.  In a narrow window the buttons go to a second line, at the right. */
+#lastAction { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+#lastText { flex: 1000 1 12em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#panelVersion, #panelNewer { white-space: nowrap; }
+#footButtons { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+#panelNewer { color: var(--warn); background: var(--warn-bg); padding: 2px 8px; border-radius: 5px; }
 #activityList { max-height: 38vh; overflow: auto; margin-top: 6px; }
 .act { border-top: 1px solid var(--line); padding: 6px 0; }
 .act .t { color: var(--muted); font-size: 12px; }

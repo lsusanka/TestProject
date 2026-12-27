@@ -79,9 +79,13 @@
   <div id="lastAction">
     <span id="lastText"></span>
     <span class="spacer"></span>
-    <button type="button" id="soundBtn" class="quiet" title="When on, two short notes mark the end of a long wait:&#10;rising when it ended well, falling when it did not.">Sound: off</button>
-    <button type="button" id="notifyBtn" class="quiet" title="When on, a notification is sent when a long wait ends while this page is not in front:&#10;GitHub's rebuild, a long check by Lean, the fetch of Mathlib.">Notifications: off</button>
-    <button type="button" id="activityBtn" title="Shows the commands the panel ran and what they answered">Show commands</button>
+    <span id="panelVersion" class="small muted" title="The version of the panel that is running. The panel prints the same line in the terminal when it starts."></span>
+    <span id="panelNewer" class="small" hidden></span>
+    <span id="footButtons">
+      <button type="button" id="soundBtn" class="quiet" title="When on, two short notes mark the end of a long wait:&#10;rising when it ended well, falling when it did not.">Sound: off</button>
+      <button type="button" id="notifyBtn" class="quiet" title="When on, a notification is sent when a long wait ends while this page is not in front:&#10;GitHub's rebuild, a long check by Lean, the fetch of Mathlib.">Notifications: off</button>
+      <button type="button" id="activityBtn" title="Shows the commands the panel ran and what they answered">Show commands</button>
+    </span>
   </div>
   <div id="activityList" hidden></div>
 </footer>

@@ -400,6 +400,103 @@ class GitTests(unittest.TestCase):
                     os.environ[k] = v
 
 
+class VersionTests(unittest.TestCase):
+    """The page shows which version runs, and says when a newer one has come to the Mac."""
+
+    def setUp(self):
+        self.sb = Sandbox(with_project=False)
+        # A panel inside the project, as in the real one: the same version as the one running.
+        self.sb.other_commit("panel/panel.py", self.program(panel.VERSION), "The panel")
+        sh(["git", "pull", "-q"], self.sb.work)
+        self.program_before = panel.PROGRAM
+        panel.PROGRAM = os.path.join(self.sb.work, "panel", "panel.py")
+        self.app = panel.App(self.sb.work)
+
+    def tearDown(self):
+        panel.PROGRAM = self.program_before
+        self.app.shutdown()
+        self.sb.close()
+
+    @staticmethod
+    def program(version):
+        return '"""A stand-in for the panel\'s program."""\nimport os\n\nVERSION = "%s"\n' % version
+
+    def test_comparing_versions(self):
+        key = panel.version_key
+        self.assertEqual(key("0.7 (26 December 2026)"), (0, 7))
+        self.assertTrue(key("0.10 (1 March 2027)") > key("0.9 (1 February 2027)"))
+        self.assertTrue(key("0.8.1") > key("0.8"))
+        self.assertTrue(key("1.0") > key("0.12"))
+        for bad in (None, "", "soon"):
+            self.assertIsNone(key(bad))
+
+    def test_the_same_version_on_the_disk(self):
+        self.assertEqual(panel.version_on_disk(), panel.VERSION)
+        st = self.app.state()
+        self.assertEqual(st["panel"]["version"], panel.VERSION)
+        self.assertIsNone(st["panel"]["newer"])
+        self.assertNotIn("is on the disk", self.app.report())
+
+    def test_get_latest_brings_a_newer_panel(self):
+        self.sb.other_commit("panel/panel.py", self.program("9.1 (1 January 2027)"), "Panel 9.1")
+        r = self.app.do_action({"name": "get"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertEqual(r["summary"], "Brought 1 change(s) from GitHub to your Mac. A newer version of the panel (9.1) is on your Mac now. "
+                                       "To use it, click Quit, then start the panel again.")
+        self.assertTrue(r.get("stays"))
+        self.assertEqual(r["state"]["panel"]["version"], panel.VERSION)          # the one running is what it was
+        self.assertEqual(r["state"]["panel"]["newer"], "9.1 (1 January 2027)")
+        self.assertIn("9.1", self.app.activity.recent(1)[0]["summary"])
+        self.assertIn("a newer one, 9.1 (1 January 2027), is on the disk and not running", self.app.report())
+        # said once, with the action that brought it; the state goes on saying it
+        r = self.app.do_action({"name": "get"})
+        self.assertIn("Nothing new", r["summary"])
+        self.assertNotIn("newer version", r["summary"])
+        self.assertFalse(r.get("stays"))
+        self.assertEqual(r["state"]["panel"]["newer"], "9.1 (1 January 2027)")
+
+    def test_an_older_panel_on_a_branch_is_no_news(self):
+        self.sb.other_commit("panel/panel.py", self.program("0.3 (20 December 2026)"), "An old panel", branch="old-days", new_branch=True)
+        r = self.app.do_action({"name": "get"})                      # the panel learns of the branch
+        self.assertNotIn("newer version", r["summary"])
+        r = self.app.do_action({"name": "switch", "branch": "old-days"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertEqual(panel.version_on_disk(), "0.3 (20 December 2026)")
+        self.assertNotIn("newer version", r["summary"])
+        self.assertIsNone(r["state"]["panel"]["newer"])
+        # back on main the panel on the disk is the one running again
+        r = self.app.do_action({"name": "switch", "branch": "main"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertNotIn("newer version", r["summary"])
+        self.assertIsNone(r["state"]["panel"]["newer"])
+
+    def test_a_newer_panel_on_a_branch(self):
+        self.sb.other_commit("panel/panel.py", self.program("9.2 (2 January 2027)"), "A panel to try", branch="try-panel", new_branch=True)
+        r = self.app.do_action({"name": "get"})                      # the panel learns of the branch; main itself has nothing new
+        self.assertNotIn("newer version", r["summary"])
+        self.assertIsNone(r["state"]["panel"]["newer"])
+        r = self.app.do_action({"name": "switch", "branch": "try-panel"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertTrue(r["summary"].endswith("A newer version of the panel (9.2) is on your Mac now. To use it, click Quit, then start the panel again."), r["summary"])
+        self.assertEqual(r["state"]["panel"]["newer"], "9.2 (2 January 2027)")
+
+    def test_a_program_file_that_cannot_be_read(self):
+        os.remove(panel.PROGRAM)
+        self.assertIsNone(panel.version_on_disk())
+        self.assertIsNone(panel.newer_version())
+        self.assertIsNone(self.app.state()["panel"]["newer"])
+        with open(panel.PROGRAM, "w", encoding="utf-8") as f:
+            f.write("nothing that names a version\n")
+        self.assertIsNone(panel.version_on_disk())
+        self.assertIsNone(self.app.state()["panel"]["newer"])
+
+    def test_the_page_has_a_place_for_it(self):
+        with open(os.path.join(panel.PAGE_DIR, "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn('id="panelVersion"', page)
+        self.assertIn('id="panelNewer"', page)
+
+
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         self.sb = Sandbox(with_project=False)

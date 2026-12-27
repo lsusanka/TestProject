@@ -71,7 +71,8 @@
     showActivity: false, pollTimer: null, refreshing: null, noteKind: null, keepMine: null, loading: 0, rev: null,
     // Waits and their ends (see "waits and their ends" below).
     rebuildWait: null, rebuildHead: null, leanWait: null, fetching: false, fetchSeen: undefined, marks: {}, busyName: null,
-    titleNote: "", seenFor: 0, notify: false, chipsSig: null, bannerSig: null,
+    titleNote: "", seenFor: 0, notify: false, sampleDue: false, loads: 0, chipsSig: null, bannerSig: null,
+    sound: false, lastSound: null,
     long: 5,          // seconds; a wait shorter than this ends without pulse, mark or notification
   };
 
@@ -117,7 +118,7 @@
   // not go away by itself.
   function notice(ok, text, stays) {
     clearTimeout(S.noticeTimer);
-    S.notice = text ? { ok, text } : null;
+    S.notice = text ? { ok, text, stays: !!stays } : null;
     renderNotice();
     if (ok && text && !stays) S.noticeTimer = setTimeout(() => { S.notice = null; renderNotice(); }, 20000);
   }
@@ -174,8 +175,9 @@
 
   // A wait has ended.  e: { box, ok, text, short, took, band, stays }.  The caller draws the top afterwards.
   function waitEnded(e) {
+    playSound(!!e.ok);
     if (e.box) S.marks[e.box] = { at: Date.now(), ok: !!e.ok, took: e.took };
-    if (e.band !== false && e.text) notice(!!e.ok, e.text, e.stays || staysAfter(e.took));
+    if (e.band !== false && e.text) notice(!!e.ok, e.text, e.stays !== undefined ? e.stays : staysAfter(e.took));
     if (!away()) return;
     S.titleNote = (e.ok ? "✓ " : "✗ ") + e.short;
     S.seenFor = 0;
@@ -199,34 +201,157 @@
     const on = S.notify && "Notification" in window && Notification.permission === "granted";
     $("notifyBtn").textContent = "Notifications: " + (on ? "on" : "off");
   }
+  const SAMPLE = "Notifications are on. This is how the end of a long wait is announced while this page is not in front.";
+  const SAMPLE_WHERE = "Whether it appears on the screen depends on the browser and on the Mac's settings.";
+
+  // The sample is sent when the page is no longer in front, because that is when the real ones
+  // are sent.
+  function sendSample(now) {
+    S.sampleDue = false;
+    try {
+      const n = new Notification("Lean panel", { body: SAMPLE });
+      n.onclick = () => { window.focus(); n.close(); };
+    } catch (e) { /* ignore */ }
+    notice(true, (now ? "Notifications are on, and a sample was sent just now. " : "A sample notification was sent when this page was no longer in front. ") + SAMPLE_WHERE, true);
+  }
+  function sampleIfDue() {
+    if (S.sampleDue && S.notify && away()) sendSample(false);
+  }
+
   async function toggleNotify() {
     if (!("Notification" in window)) return notice(false, "This browser does not let a page show notifications.");
     if (S.notify && Notification.permission === "granted") {
       S.notify = false;
+      S.sampleDue = false;
       try { localStorage.removeItem("leanPanel.notify"); } catch (e) { /* ignore */ }
       renderNotify();
       return notice(true, "Notifications are off. The boxes at the top, this band and the tab's title still tell when a wait has ended.");
     }
     let p = Notification.permission;
-    if (p === "default") {
+    const asked = p === "default";
+    if (asked) {
       try {
         p = await new Promise(done => { const r = Notification.requestPermission(done); if (r && r.then) r.then(done, () => done("denied")); });
       } catch (e) { p = "denied"; }
     }
     if (p !== "granted") {
       renderNotify();
-      return notice(false, "The browser does not allow this page to show notifications. To change that, click the symbol at the left end of the address bar, allow notifications there, and press this button again.");
+      if (p === "default") return notice(false, "The browser's question was closed without an answer, so notifications stay off. Press this button again to be asked once more.");
+      return notice(false, "The browser does not allow this page to show notifications. If you want them, allow them for this page in the browser's settings, then press this button again.");
     }
     S.notify = true;
     try { localStorage.setItem("leanPanel.notify", "1"); } catch (e) { /* ignore */ }
     renderNotify();
-    try { new Notification("Lean panel", { body: "Notifications are on. This is how the end of a long wait is announced while this page is not in front." }); } catch (e) { /* ignore */ }
-    notice(true, "Notifications are on, and a sample was sent just now. If you saw none, your Mac is holding them back: open System Settings, then Notifications, then your browser's name, and allow them there.", true);
+    // After the browser's own question the page may not have the keyboard back yet: give it a moment.
+    if (asked) await new Promise(done => setTimeout(done, 600));
+    if (!S.notify) return;
+    if (away()) return sendSample(true);       // not in front even now, so there is nothing to wait for
+    S.sampleDue = true;
+    notice(true, "Notifications are on. A sample is sent the moment this page is no longer in front.", true);
+  }
+
+  // ---- sound
+  // Two short notes at the end of a wait: rising when it ended well, falling when it did not.
+  // The browser's own tone generator makes them, so no sound file is needed.  Two things shape
+  // the code.  A browser lets a page make a sound only after a click or a key press in it, so
+  // the generator is set going at the first of those (see start()).  And a generator left
+  // running keeps the Mac's sound output busy, which can keep the Mac from going to sleep, so
+  // it is put to rest after each sound and woken for the next.
+  const NOTES = { good: [[659.25, 0.16], [880, 0.36]], bad: [[392, 0.20], [293.66, 0.42]] };   // [pitch in Hz, length in s]
+  let audio = null, audioFree = false, audioRest = null, audioUntil = 0;
+
+  // Puts the notes on the generator `ac`, from its time `t0` on; returns their length in seconds.
+  // Each note comes in quickly, holds, and dies away; the second begins as the first dies.
+  function scheduleNotes(ac, ok, t0) {
+    let t = t0, end = t0;
+    for (const [pitch, len] of (ok ? NOTES.good : NOTES.bad)) {
+      const osc = ac.createOscillator(), gain = ac.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(pitch, t);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(0.3, t + 0.015);
+      gain.gain.setValueAtTime(0.3, t + len * 0.5);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + len);
+      osc.connect(gain);
+      gain.connect(ac.destination);
+      osc.start(t);
+      osc.stop(t + len + 0.02);
+      end = t + len + 0.02;
+      t += len * 0.8;
+    }
+    return end - t0;
+  }
+  function restSoon(after) {
+    clearTimeout(audioRest);
+    audioRest = setTimeout(() => { try { if (audio && audio.state === "running") audio.suspend(); } catch (e) { /* ignore */ } }, Math.round(after * 1000));
+  }
+  // Wakes the generator and calls `then` once it runs.  If it does not run within a moment
+  // (no click or key press in the page yet), nothing is played later in its stead.
+  // Returns false when this browser has no tone generator.
+  function withAudio(then) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    try {
+      if (!audio || audio.state === "closed") { audio = new AC(); audioFree = false; audioUntil = 0; }
+      const ac = audio, asked = Date.now();
+      const go = () => {
+        if (ac.state !== "running") return;
+        audioFree = true;
+        if (then && Date.now() - asked <= 1500) then(ac);
+        restSoon(Math.max(0.2, audioUntil - ac.currentTime + 0.4));     // not before the last note has ended
+      };
+      // Always by way of resume(), also when the generator runs: a rest that is just setting in is undone by it.
+      const r = ac.resume();
+      if (r && r.then) r.then(go, () => {}); else go();
+    } catch (e) { return false; }
+    return true;
+  }
+  // The notes for one ended wait.  Two waits that end together are heard one after the other.
+  function sounding(ac, ok) {
+    const t0 = Math.max(ac.currentTime + 0.03, audioUntil + 0.12);
+    if (t0 - ac.currentTime > 2) return false;                          // enough is sounding already
+    audioUntil = t0 + scheduleNotes(ac, ok, t0);
+    return true;
+  }
+  function playSound(ok) {
+    if (!S.sound) return;
+    const rec = S.lastSound = { ok: !!ok, at: Date.now(), played: false };
+    withAudio(ac => { rec.played = sounding(ac, ok); });
+  }
+  function renderSound() {
+    $("soundBtn").textContent = "Sound: " + (S.sound ? "on" : "off");
+  }
+  async function toggleSound() {
+    if (S.sound) {
+      S.sound = false;
+      try { localStorage.removeItem("leanPanel.sound"); } catch (e) { /* ignore */ }
+      renderSound();
+      return notice(true, "Sound is off.");
+    }
+    S.sound = true;
+    renderSound();
+    // The sample, which also shows whether this browser lets the page make a sound at all.
+    const rec = S.lastSound = { ok: true, at: Date.now(), played: false };
+    const can = withAudio(ac => { rec.played = sounding(ac, true); });
+    for (let i = 0; can && !rec.played && i < 15; i++) await new Promise(done => setTimeout(done, 100));
+    if (!S.sound) return;                          // switched off again meanwhile
+    if (!rec.played) {
+      S.sound = false;
+      renderSound();
+      return notice(false, "This browser did not let the page make a sound, so Sound stays off.");
+    }
+    try { localStorage.setItem("leanPanel.sound", "1"); } catch (e) { /* ignore */ }
+    notice(true, "Sound is on. You have just heard how the end of a wait sounds. When something failed, the two notes fall instead of rising.");
+  }
+  // A click or a key press in the page: from now on the browser lets the page make a sound.
+  function freeAudio() {
+    if (S.sound && !audioFree) withAudio(null);
   }
 
   // Once a second: the clocks, the tab's title, and a wait that GitHub never took up.
   function tick() {
     if (S.stopped) return;
+    sampleIfDue();
     const now = nowS();
     document.querySelectorAll(".clock[data-since]").forEach(n => {
       const t = Math.max(0, now - Number(n.getAttribute("data-since")));
@@ -296,24 +421,30 @@
   }
 
   // Lean: from "Starting" or "Checking" to "Ready".  Typing starts the count afresh, so that
-  // only a check that kept you waiting is announced.
+  // only a check that kept you waiting is announced.  One exception: a key pressed during a
+  // wait that has lasted five seconds already does not silence its end.  (Whether that key made
+  // Lean begin again the page cannot know, so such an end is told without a time.)
   function watchLean() {
-    const ls = leanStatusText();
+    const ls = leanStatusText(), now = nowS();
     let w = S.leanWait;
     if (ls.wait) {
-      if (!w) w = S.leanWait = { since: nowS(), version: S.version };
-      else if (w.version !== S.version) { w.version = S.version; w.since = nowS(); }
+      if (!w || w.load !== S.loads) w = S.leanWait = { since: now, version: S.version, load: S.loads, waited: false };
+      else if (w.version !== S.version) {
+        if (now - w.since >= S.long) w.waited = true;
+        w.version = S.version;
+        w.since = now;
+      }
       delete S.marks.lean;
       return;
     }
     if (!w) return;
     S.leanWait = null;
-    const took = nowS() - w.since;
-    if (took < S.long) return;
+    const span0 = now - w.since, timed = span0 >= S.long, took = timed ? span0 : undefined;
+    if (!timed && !w.waited) return;
     if (ls.text === "Ready" && S.file) {
       const errors = ((S.lastLean && S.lastLean.messages) || []).filter(m => m.severity === 1).length;
-      waitEnded({ box: "lean", ok: !errors, took, short: errors ? "Lean: " + plural(errors, "error") : "Lean has checked",
-                  text: "Lean has checked " + S.file.path + " (it took " + span(took) + "). " + $("resultsSummary").textContent
+      waitEnded({ box: "lean", ok: !errors, took, stays: timed ? undefined : away(), short: errors ? "Lean: " + plural(errors, "error") : "Lean has checked",
+                  text: "Lean has checked " + S.file.path + (timed ? " (it took " + span(took) + ")" : "") + ". " + $("resultsSummary").textContent
                         + (errors ? " Lean's messages hold " + plural(errors, "error") + "." : "") });
     } else if (ls.tone === "bad") {
       waitEnded({ box: "lean", ok: false, took, short: "Lean did not start",
@@ -767,6 +898,7 @@
     S.saved = f.text;
     S.dirty = false;
     S.version++;
+    S.loads++;
     S.leanSent = null;
     S.keepMine = null;
     if (same && keepCursor) S.editor.replaceText(f.text);
@@ -1319,8 +1451,15 @@
     $("quitBtn").addEventListener("click", quit);
     $("activityBtn").addEventListener("click", () => { S.showActivity = !S.showActivity; renderActivity(); });
     $("notifyBtn").addEventListener("click", toggleNotify);
+    $("soundBtn").addEventListener("click", toggleSound);
+    document.addEventListener("pointerdown", freeAudio, true);
+    document.addEventListener("keydown", freeAudio, true);
+    window.addEventListener("blur", sampleIfDue);
+    document.addEventListener("visibilitychange", sampleIfDue);
     try { S.notify = localStorage.getItem("leanPanel.notify") === "1"; } catch (e) { /* ignore */ }
     renderNotify();
+    try { S.sound = localStorage.getItem("leanPanel.sound") === "1"; } catch (e) { /* ignore */ }
+    renderSound();
     setInterval(tick, 1000);
     window.addEventListener("beforeunload", beforeUnload);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
@@ -1335,6 +1474,6 @@
     poll();
   }
 
-  window.LeanPanel = { state: S };          // for tests and for looking around in the browser's console
+  window.LeanPanel = { state: S, scheduleNotes, playSound };          // for tests and for looking around in the browser's console
   start();
 })();

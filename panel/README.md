@@ -1,6 +1,6 @@
 # Lean panel
 
-One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.6, 25 December 2026. Written by Claude at Larry's request.
+One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.7, 26 December 2026. Written by Claude at Larry's request.
 
 It is a second, narrower front panel over the same two programs that VS Code drives: Git, which talks to GitHub, and Lean. VS Code does not need to be open. Close a file in VS Code before you edit it in the panel, so that two editors do not hold different versions.
 
@@ -48,9 +48,10 @@ Some things take long enough to walk away from: GitHub's rebuild after **Send to
 
 - **While it lasts.** The box concerned (GitHub's rebuild, or Lean) shows a stripe that moves along its lower edge, and a clock that counts up. A button you pressed shows the same stripe until its action has finished. After **Send to GitHub** the box GitHub's rebuild waits at once, before GitHub has listed the rebuild.
 - **When it ends.** The box changes colour, pulses three times, and carries the mark **new** until you click the box or the next wait in it begins. The band under the buttons says what ended and how long it took; after a wait of 20 seconds or more, or when the page was not in front, that band stays until you close it. The box GitHub's rebuild keeps showing how long GitHub took.
-- **When the page is not in front** (another tab, another program). The title of the browser's tab changes as well, for example to "✓ Rebuild passed", and goes back a few seconds after you return. With **Notifications: on**, at the bottom of the page, your Mac also shows a notification. The first press asks the browser for its permission and sends a sample. If no sample appears, macOS is holding notifications back: System Settings, Notifications, then the browser's name.
+- **When the page is not in front** (another tab, another program). The title of the browser's tab changes as well, for example to "✓ Rebuild passed", and goes back a few seconds after you return. With **Notifications: on**, at the bottom of the page, a notification is sent as well. The first press asks the browser for its permission, and a sample is sent as soon as the page is no longer in front. Whether a notification appears on the screen depends on the browser and on the Mac's settings.
+- **Sound.** With **Sound: on**, at the bottom of the page, two short notes mark the end of a wait, whether the page is in front or not: rising when it ended well, falling when it did not. Pressing the button plays the rising notes as a sample. The Mac's volume sets how loud they are. A browser lets a page make a sound only after you have clicked or typed in it, so a wait that ends before you have touched a newly opened page ends silently.
 
-Apart from GitHub's rebuild and the fetch of Mathlib, a wait shorter than five seconds ends without any of this. In Lean's box, typing starts the count afresh, so that only a check that kept you waiting is announced. "Ready" in Lean's box means that Lean has checked the text as it stands in the editor now.
+Apart from GitHub's rebuild and the fetch of Mathlib, a wait shorter than five seconds ends without any of this. In Lean's box the count starts afresh with each keystroke, so the time given is the time since your last keystroke, and a check that ends within five seconds of it is not announced. There is one exception. If Lean had kept you waiting five seconds or more before that keystroke, the end is announced all the same, without a time (the page cannot know whether the keystroke made Lean begin again). "Ready" in Lean's box means that Lean has checked the text as it stands in the editor now.
 
 The panel asks GitHub every 15 seconds while a rebuild runs, so its end can show up to 15 seconds late. Some browsers slow down a page that is not in front; the tab's title and the notification can then come up to a minute late.
 
@@ -81,7 +82,7 @@ Press **Fetch Mathlib** in that band. The band then shows what is going on (copy
 - Before it begins, the panel asks Mathlib's server whether it answers. If not, it says so at once. Behind a firewall, allow the program `curl` to reach `cache.mathlib.org`, and `git` to reach `github.com`.
 - The panel wants 9 GB free on the disk before it begins.
 - **Quit** during a fetch asks first, then stops the fetch. What was downloaded is kept. The band then says that an earlier fetch did not finish; press **Fetch Mathlib** again and it goes on from there. The same holds when some files failed to arrive.
-- The downloaded packages stay in the folder `.cache/mathlib` in your home folder (about half a gigabyte for each version of Mathlib). A second project with the same version of Mathlib then needs no download, only the unpacking.
+- The downloaded packages stay in the folder `.cache/mathlib` in your home folder (about half a gigabyte for each version of Mathlib). When they are there already, from an earlier fetch in this project or from another project with the same version of Mathlib, nothing is downloaded again: the fetch only unpacks them and takes about a minute or less.
 
 ## Reading a proof
 
@@ -112,7 +113,7 @@ When Git is in a state the panel does not know (a half-finished merge, a conflic
 - The panel cannot tell a complete set of Mathlib's compiled files from one that another program left half unpacked. It knows of a fetch that it began itself and that did not finish.
 - Notifications depend on the browser and on macOS allowing them; the panel can only ask.
 - New files cannot be created in the panel.
-- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Also with two projects that use Mathlib (Lean 4.35.0 and 4.37.0-rc2). On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. On 23 December 2026 it was started, from inside the project, on a Mac with an Apple chip. On 24 and 25 December 2026 it went through Save, Record and Send, and through a trial with a project that uses Mathlib, on that Mac and on a second Intel Mac (macOS Sonoma, Firefox). Version 0.6 (the signals for waits, and Fetch Mathlib) was tested on Linux with Chrome only, the fetch also against Mathlib's own server; notifications were tested with a stand-in, never on a Mac. Not yet tried in Safari.
+- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Also with two projects that use Mathlib (Lean 4.35.0 and 4.37.0-rc2). On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. On 23 December 2026 it was started, from inside the project, on a Mac with an Apple chip. On 24 and 25 December 2026 it went through Save, Record and Send, and through a trial with a project that uses Mathlib, on that Mac and on a second Intel Mac (macOS Sonoma, Firefox). The signals for waits and Fetch Mathlib (version 0.6) were tested on Linux with Chrome, the fetch also against Mathlib's own server. On 26 December 2026 they were tried on the Mac with the Apple chip, in Firefox: Lean's waits, Fetch Mathlib and the tab's title. The signal for GitHub's rebuild has not been seen on a Mac yet. Version 0.7 (the sound, and corrections to the waits) was tested on Linux with Chrome only; the sound was checked by its numbers, not by ear. Not yet tried in Safari.
 
 ## For whoever maintains it
 

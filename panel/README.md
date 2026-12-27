@@ -1,6 +1,6 @@
 # Lean panel
 
-One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.7, 26 December 2026. Written by Claude at Larry's request.
+One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.8, 26 December 2026. Written by Claude at Larry's request.
 
 It is a second, narrower front panel over the same two programs that VS Code drives: Git, which talks to GitHub, and Lean. VS Code does not need to be open. Close a file in VS Code before you edit it in the panel, so that two editors do not hold different versions.
 
@@ -20,6 +20,8 @@ To stop, press **Quit** at the top right of the page. The terminal then says tha
 
 Starting the panel a second time does no harm: it opens the page of the panel that is already running.
 
+**A newer version of the panel.** The panel lies inside the project, so **Get latest** can bring a newer version of it, and so can a change of branch. The panel that is running stays what it was. The page then says so: the band of that action ends with "A newer version of the panel (…) is on your Mac now", and the bottom row goes on saying it. To use the newer version, click **Quit**, then start the panel again. The first line in the terminal and the bottom row of the page then name the new version.
+
 If macOS asks whether `python3` may accept incoming network connections, either answer will do: the panel is reached only from this Mac.
 
 ## What the page shows
@@ -29,7 +31,7 @@ If macOS asks whether `python3` may accept incoming network connections, either 
 - **Left.** The results (theorems, definitions) of the open file with their state, the files, GitHub's side, and the latest recorded changes.
 - **Middle.** The file. You can edit Lean files and text files. Lean rechecks as you type, without saving.
 - **Right.** What Lean knows before and after the line the cursor is on, and Lean's messages.
-- **Bottom.** The last action. **Show commands** lists every command the panel ran and what it answered. **Notifications** is explained in the next section.
+- **Bottom.** The last action, and at the right the version of the panel that is running, for example "Lean panel 0.8 (26 December 2026)". **Show commands** lists every command the panel ran and what it answered. **Sound** and **Notifications** are explained in the next section.
 
 The marks in the list of results:
 
@@ -113,7 +115,7 @@ When Git is in a state the panel does not know (a half-finished merge, a conflic
 - The panel cannot tell a complete set of Mathlib's compiled files from one that another program left half unpacked. It knows of a fetch that it began itself and that did not finish.
 - Notifications depend on the browser and on macOS allowing them; the panel can only ask.
 - New files cannot be created in the panel.
-- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Also with two projects that use Mathlib (Lean 4.35.0 and 4.37.0-rc2). On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. On 23 December 2026 it was started, from inside the project, on a Mac with an Apple chip. On 24 and 25 December 2026 it went through Save, Record and Send, and through a trial with a project that uses Mathlib, on that Mac and on a second Intel Mac (macOS Sonoma, Firefox). The signals for waits and Fetch Mathlib (version 0.6) were tested on Linux with Chrome, the fetch also against Mathlib's own server. On 26 December 2026 they were tried on the Mac with the Apple chip, in Firefox: Lean's waits, Fetch Mathlib and the tab's title. The signal for GitHub's rebuild has not been seen on a Mac yet. Version 0.7 (the sound, and corrections to the waits) was tested on Linux with Chrome only; the sound was checked by its numbers, not by ear. Not yet tried in Safari.
+- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Also with two projects that use Mathlib (Lean 4.35.0 and 4.37.0-rc2). On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. On 23 December 2026 it was started, from inside the project, on a Mac with an Apple chip. On 24 and 25 December 2026 it went through Save, Record and Send, and through a trial with a project that uses Mathlib, on that Mac and on a second Intel Mac (macOS Sonoma, Firefox). The signals for waits and Fetch Mathlib (version 0.6) were tested on Linux with Chrome, the fetch also against Mathlib's own server. On 26 December 2026 they were tried on the Mac with the Apple chip, in Firefox: Lean's waits, Fetch Mathlib and the tab's title. The signal for GitHub's rebuild has not been seen on a Mac yet. Version 0.7 (the sound, and corrections to the waits) and version 0.8 (the version on the page) were tested on Linux with Chrome; the sound was also heard on two Macs, in Firefox. Not yet tried in Safari.
 
 ## For whoever maintains it
 

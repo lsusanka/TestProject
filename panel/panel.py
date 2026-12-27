@@ -29,8 +29,9 @@ import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.7 (26 December 2026)"
-HERE = os.path.dirname(os.path.abspath(__file__))
+VERSION = "0.8 (26 December 2026)"
+PROGRAM = os.path.abspath(__file__)
+HERE = os.path.dirname(PROGRAM)
 PAGE_DIR = os.path.join(HERE, "page")
 STANDARD_AXIOMS = ("propext", "Classical.choice", "Quot.sound")
 EDITABLE = (".lean", ".md", ".txt")
@@ -198,6 +199,54 @@ def mathlib_phase(line):
     if re.search(r"\[\d+/\d+\] (Built|Building|Compiling|Linking|Replayed|Running)", line):
         return ("Preparing …", None)
     return None
+
+
+# --------------------------------------------------------------------------
+# The panel's own version: the one running, and the one on the disk
+# --------------------------------------------------------------------------
+
+def version_key(version):
+    """'0.7 (26 December 2026)' gives (0, 7), for comparing; None when no number leads the text."""
+    m = re.match(r"\s*(\d+(?:\.\d+)*)", version or "")
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+_disk_version = [None, None]          # (what the file looked like, the version read from it)
+
+
+def version_on_disk():
+    """The version named in the program's file as it stands on the disk now.
+
+    The running program keeps the version it was started with.  "Get latest", or a change of
+    branch, can put another panel.py in its place meanwhile; this is how the panel notices."""
+    try:
+        st = os.stat(PROGRAM)
+        seen = (PROGRAM, st.st_ino, st.st_mtime, st.st_size)
+        if _disk_version[0] != seen:
+            found = None
+            with open(PROGRAM, "r", encoding="utf-8", errors="replace") as f:
+                for i, line in enumerate(f):
+                    m = re.match(r'VERSION\s*=\s*"([^"]+)"', line)
+                    if m:
+                        found = m.group(1)
+                        break
+                    if i > 200:
+                        break
+            _disk_version[0], _disk_version[1] = seen, found
+        return _disk_version[1]
+    except OSError:
+        return None
+
+
+def newer_version():
+    """The version on the disk if it is newer than the one running, else None."""
+    disk = version_on_disk()
+    a, b = version_key(disk), version_key(VERSION)
+    return disk if (a and b and a > b) else None
+
+
+NEWER_PANEL = (" A newer version of the panel (%s) is on your Mac now. "
+               "To use it, click Quit, then start the panel again.")
 
 
 # --------------------------------------------------------------------------
@@ -1597,6 +1646,7 @@ class App:
                     "summary": "Still working on \"%s\". Wait for it to finish." % ((self.busy or {}).get("label") or "another action")}
         self.busy = {"label": label, "since": time.time()}
         rec = []
+        newer_before = newer_version()
         try:
             res = fn(rec) or {}
         except Exception as e:
@@ -1607,6 +1657,10 @@ class App:
             self.busy = None
             self.action_lock.release()
         self._files_cache = (0, None)
+        newer = newer_version()
+        if newer and newer != newer_before:
+            res["summary"] = (res.get("summary") or "").rstrip() + NEWER_PANEL % newer.split(" ")[0]
+            res["stays"] = True
         entry = self.activity.add(label, res.get("ok"), res.get("summary", ""), rec, detail=res.get("detail"))
         res["entry"] = entry["id"]
         if res.get("files_changed") and not self.lean.restart_if_project_changed():
@@ -1926,7 +1980,7 @@ class App:
                 nxt = "record"
             elif g.get("unsent") and not st.get("on_default"):
                 nxt = "send"
-        out = {"panel": {"version": VERSION, "python": platform.python_version(), "system": platform.platform()},
+        out = {"panel": {"version": VERSION, "newer": newer_version(), "python": platform.python_version(), "system": platform.platform()},
                "project": info, "git": g, "github": self.github.view(st, remote_sha) if st["ok"] else None,
                "lean": self.lean.status(), "build": {k: v for k, v in self.build_state.items()},
                "mathlib": fetch,
@@ -1944,7 +1998,8 @@ class App:
         st = self.git.status()
         info = self.project_info()
         lines = ["Lean panel report, " + time.strftime("%Y-%m-%d %H:%M:%S %Z"),
-                 "Panel %s; Python %s; %s" % (VERSION, platform.python_version(), platform.platform()),
+                 "Panel %s%s; Python %s; %s" % (VERSION, " (a newer one, %s, is on the disk and not running)" % newer_version() if newer_version() else "",
+                                                platform.python_version(), platform.platform()),
                  "Project %s at %s; toolchain %s; Mathlib %s" % (info["name"], info["root"], info["toolchain"] or "?",
                                                                  "yes" if info["mathlib"] else "no")]
         for argv in (["git", "--version"], ["lake", "--version"]):

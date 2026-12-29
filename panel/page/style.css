@@ -141,6 +141,7 @@ aside section { margin-bottom: 16px; }
 #results.stale { opacity: 0.55; }
 .badge { font-size: 11px; border-radius: 5px; padding: 0 5px; background: var(--warn-bg); color: var(--warn); margin-left: 6px; white-space: nowrap; }
 .line { padding: 2px 0; overflow-wrap: anywhere; }
+#ghRead { padding: 0 0 2px; }
 .commit { font-size: 12px; padding: 3px 0; border-top: 1px solid var(--line); }
 .commit:first-child { border-top: none; }
 .commit .who { color: var(--muted); }

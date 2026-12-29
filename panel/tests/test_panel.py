@@ -692,6 +692,12 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("? input.value.trim() :", self.js)
         self.assertIn("branch: pick.name", self.js)
 
+    def test_version_0_9_1_has_its_places(self):
+        self.assertIn('id="ghRead"', self.html)
+        for word in ('q.push("shown=1")', 'q.push("back=" + S.back)', 'window.addEventListener("focus", cameBack)', "S.wentOut = true",
+                     "renderGhRead", '"ghNote"'):
+            self.assertIn(word, self.js)
+
     def test_version_0_9_has_its_places(self):
         self.assertIn('id="copyLineBtn"', self.html)
         self.assertIn("Copy this line for Claude", self.html)
@@ -1092,25 +1098,52 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
     pull = None             # how the rebuild of the pull request ended ("success", "failure", "running"), if there is one
     sha = ""
     hits = 0
+    paths = []              # every address that was asked for, in order
+    left = None             # GitHub's count of the readings left to this address, if it is to keep one
+    reset_in = 1800         # ... and in how many seconds its hour is over
+    began = None            # when the rebuild began (seconds since 1970), for one that is to be recent
+    no_pulls = False        # no pull request is open
+
+    @classmethod
+    def fresh(cls):
+        cls.mode, cls.pull, cls.left, cls.reset_in, cls.began, cls.no_pulls = "normal", None, None, 1800, None, False
+        del cls.paths[:]
 
     def do_GET(self):
         FakeGitHub.hits += 1
+        FakeGitHub.paths.append(self.path)
         if FakeGitHub.mode == "private":
             return self.reply(404, {"message": "Not Found"})
         if FakeGitHub.mode == "limited":
             return self.reply(403, {"message": "API rate limit exceeded"}, {"X-RateLimit-Remaining": "0"})
+        if FakeGitHub.mode == "pause":
+            return self.reply(429, {"message": "You have exceeded a secondary rate limit."}, {"Retry-After": "90"})
+        count = {}
+        if FakeGitHub.left is not None:
+            # As GitHub does it: every answer carries the count, and at nought it refuses until the hour is over.
+            reset = str(int(time.time()) + FakeGitHub.reset_in)
+            if FakeGitHub.left <= 0:
+                return self.reply(403, {"message": "API rate limit exceeded for 203.0.113.7."},
+                                  {"X-RateLimit-Limit": "60", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset})
+            FakeGitHub.left -= 1
+            count = {"X-RateLimit-Limit": "60", "X-RateLimit-Remaining": str(FakeGitHub.left), "X-RateLimit-Reset": reset}
         if "/pulls" in self.path:
-            if self.headers.get("If-None-Match") == '"pulls-1"':
-                return self.reply(304, None)
-            return self.reply(200, [{"number": 7, "title": "My work", "html_url": "https://github.com/o/r/pull/7",
-                                     "head": {"ref": "work-1"}, "base": {"ref": "main"}, "user": {"login": "someone"}}],
-                              {"ETag": '"pulls-1"'})
+            etag = '"pulls-0"' if FakeGitHub.no_pulls else '"pulls-1"'
+            if self.headers.get("If-None-Match") == etag:
+                return self.reply(304, None, count)
+            pulls = [] if FakeGitHub.no_pulls else [{"number": 7, "title": "My work", "html_url": "https://github.com/o/r/pull/7",
+                                                     "head": {"ref": "work-1"}, "base": {"ref": "main"}, "user": {"login": "someone"}}]
+            return self.reply(200, pulls, dict(count, ETag=etag))
         if "/actions/runs" in self.path:
             runs = [{"head_branch": "work-1", "head_sha": FakeGitHub.sha, "status": "completed",
                      "conclusion": {"normal": "success", "failed": "failure"}.get(FakeGitHub.mode, "success"),
                      "html_url": "https://github.com/o/r/actions/runs/1", "created_at": "2026-12-19T00:00:00Z",
                      "run_started_at": "2026-12-19T00:00:02Z", "updated_at": "2026-12-19T00:01:34Z",
                      "name": "Lean build", "event": "push"}]
+            if FakeGitHub.began is not None:
+                iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+                runs[0].update(created_at=iso(FakeGitHub.began), run_started_at=iso(FakeGitHub.began + 2),
+                               updated_at=iso(FakeGitHub.began + 94))
             if FakeGitHub.mode == "running":
                 runs[0].update(status="in_progress", conclusion=None, updated_at="2026-12-19T00:00:20Z")
             if FakeGitHub.pull:
@@ -1121,7 +1154,7 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
                                 "html_url": "https://github.com/o/r/actions/runs/2", "created_at": "2026-12-19T00:05:00Z",
                                 "run_started_at": "2026-12-19T00:05:01Z", "updated_at": "2026-12-19T00:05:41Z",
                                 "name": "Lean build", "event": "pull_request"})
-            return self.reply(200, {"workflow_runs": runs})
+            return self.reply(200, {"workflow_runs": runs}, count)
         return self.reply(404, {})
 
     def reply(self, code, obj, headers=None):
@@ -1137,8 +1170,9 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
         pass
 
 
-@unittest.skipUnless(shutil.which("curl"), "curl is not installed")
-class GitHubTests(unittest.TestCase):
+class GitHubCase(unittest.TestCase):
+    """A project whose branch work-1 is on GitHub, and a stand-in for GitHub's public information."""
+
     def setUp(self):
         self.sb = Sandbox(with_project=False)
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
@@ -1154,7 +1188,7 @@ class GitHubTests(unittest.TestCase):
         # the address of the stand-in looks like GitHub's to the panel
         self.app.git.remote_url = lambda: "https://github.com/o/r.git"
         FakeGitHub.sha = sh(["git", "rev-parse", "HEAD"], self.sb.work).strip()
-        FakeGitHub.mode, FakeGitHub.pull = "normal", None
+        FakeGitHub.fresh()
 
     def tearDown(self):
         os.environ.pop("PANEL_GITHUB_API", None)
@@ -1170,6 +1204,9 @@ class GitHubTests(unittest.TestCase):
         self.app.github.refresh()
         return self.app.state()["github"]
 
+
+@unittest.skipUnless(shutil.which("curl"), "curl is not installed")
+class GitHubTests(GitHubCase):
     def test_pull_request_and_rebuild(self):
         v = self.view()
         self.assertIsNone(v["error"])
@@ -1281,6 +1318,414 @@ class GitHubTests(unittest.TestCase):
         self.assertIn("the result appears in the panel", self.app.do_action({"name": "send"})["summary"])
 
 
+@unittest.skipUnless(shutil.which("curl"), "curl is not installed")
+class ReadingTests(GitHubCase):
+    """How often the panel reads GitHub's public information.
+
+    29 December 2026: on one Mac the 60 readings an hour that GitHub allows an internet address were
+    used up within the hour.  The panel asked twice after every action, twice every 15 seconds for four
+    minutes after each Send, and twice every five minutes besides.  The tests move the panel's clock
+    by hand: step(t) is what its thread does t seconds after the start of the test."""
+
+    def setUp(self):
+        super().setUp()
+        self.app._gh_watch = None           # the Send that prepared the project is over and done with
+        self.t0 = time.time()
+
+    def step(self, after, shown=False, back=False):
+        now = self.t0 + after
+        if shown or back:
+            self.app.page_seen(shown, back, now=now)
+        why = self.app._gh_due(now)
+        if why:
+            self.app._gh_look(why, now)
+        return why
+
+    def asked(self):
+        """What was asked of GitHub since the last call: P for the pull requests, R for the rebuilds."""
+        got = "".join("P" if "/pulls" in p else "R" if "/actions/runs" in p else "?" for p in FakeGitHub.paths)
+        del FakeGitHub.paths[:]
+        return got
+
+    def send_more(self, at=None):
+        """Record one more change and send it.  Returns when it was sent, and the answer to Send.
+        With `at`, the sending is set to that moment of the test's clock."""
+        self.sb.write("notes.md", self.sb.read("notes.md") + "more\n")
+        self.assertTrue(self.app.do_action({"name": "record", "paths": ["notes.md"], "message": "More"})["ok"])
+        r = self.app.do_action({"name": "send"})
+        self.assertTrue(r["ok"], r)
+        w = self.app._gh_watch
+        if at is not None:
+            w["since"], w["next"] = self.t0 + at, self.t0 + at + w["times"][0]
+        return w["since"] - self.t0, r
+
+    def test_when_to_ask_about_a_rebuild(self):
+        blind = panel.watch_times()
+        self.assertEqual(blind[:6], [10, 25, 45, 75, 120, 180])
+        short = panel.watch_times(32)                              # this project: about half a minute
+        self.assertEqual(short[:6], [10, 44, 57, 77, 107, 152])
+        long_ = panel.watch_times(240)                             # with Mathlib: some minutes
+        self.assertEqual(long_[:8], [10, 60, 180, 252, 265, 285, 315, 360])
+        for times in (blind, short, long_, panel.watch_times(5), panel.watch_times(5000)):
+            self.assertEqual(times, sorted(set(times)))
+            self.assertTrue(times[0] == 10 and times[-1] < panel.GH_WATCH_FOR, times)
+            self.assertLessEqual(max(b - a for a, b in zip(times, times[1:])), 120, times)    # never more than two minutes apart
+        # A rebuild that takes as long as the last one costs few readings, and one that hangs not many.
+        self.assertEqual(len([t for t in short if t <= 32 + 15]), 2)
+        self.assertEqual(len([t for t in long_ if t <= 240 + 15]), 4)
+        self.assertEqual([len(t) for t in (blind, short, long_)], [12, 12, 12])
+
+    def test_how_long_a_rebuild_is_expected_to_take(self):
+        def run(branch, event, took, ok=True, done=True):
+            return {"branch": branch, "event": event, "status": "completed" if done else "in_progress",
+                    "conclusion": ("success" if ok else "failure") if done else None,
+                    "started": "2026-12-29T10:00:00Z", "updated": "2026-12-29T10:%02d:%02dZ" % divmod(took, 60)}
+        runs = [run("b", "push", 0, done=False), run("b", "pull_request", 50, ok=False), run("a", "push", 300),
+                run("b", "pull_request", 41), run("b", "push", 33), run("b", "push", 999)]
+        self.assertEqual(panel.GitHub.expected_seconds(runs, "b"), 41)      # the longer of its two newest that passed
+        self.assertEqual(panel.GitHub.expected_seconds(runs, "c"), 300)     # never rebuilt: as the others were
+        self.assertIsNone(panel.GitHub.expected_seconds(runs[:2], "b"))
+        self.assertIsNone(panel.GitHub.expected_seconds([], "b"))
+
+    def test_after_send_only_the_rebuild_is_asked_for_until_it_has_ended(self):
+        self.assertEqual((self.step(0), self.asked()), ("full", "PR"))      # the first look, when the panel starts
+        self.app.state()
+        self.assertIsNone(self.app._gh_watch)                               # a pull request that was there already is no news
+        sent, r = self.send_more()
+        self.assertIn("the result appears in the panel", r["summary"])
+        new = sh(["git", "rev-parse", "HEAD"], self.sb.work).strip()
+        w = self.app._gh_watch
+        self.assertEqual((w["sha"], w["times"][:3]), (new, [10, 60, 104]))  # the last rebuild took 92 seconds
+        self.assertIsNone(self.step(sent + 5))
+        self.assertEqual((self.step(sent + 10.5), self.asked()), ("runs", "R"))     # GitHub does not list it yet ...
+        self.assertIsNone(self.step(sent + 15))
+        FakeGitHub.sha, FakeGitHub.mode = new, "running"
+        self.assertEqual((self.step(sent + 23), self.asked()), ("runs", "R"))       # ... so the panel asks again soon
+        self.assertEqual(self.app.state()["github"]["rebuild"]["state"], "running")
+        self.assertIsNone(self.step(sent + 50))
+        self.assertEqual((self.step(sent + 60.5), self.asked()), ("runs", "R"))
+        FakeGitHub.mode = "normal"
+        self.assertIsNone(self.step(sent + 100))
+        self.assertEqual((self.step(sent + 104.5), self.asked()), ("runs", "R"))    # when the last one had ended
+        self.assertEqual(self.app.state()["github"]["rebuild"]["state"], "passed")
+        self.assertIsNone(self.app._gh_watch)                               # it has ended: no more questions
+        # A question that falls within seconds of another reading is answered from that reading.
+        sent2, _ = self.send_more(at=sent + 300)
+        self.app.do_action({"name": "get"})
+        self.assertEqual((self.step(sent2 + 9), self.asked()), ("full", "PR"))      # (Get latest, as it happens)
+        self.app._gh_watch["next"] = self.t0 + sent2 + 10                   # (as if that look had not known of the Send)
+        self.assertIsNone(self.step(sent2 + 10.5))
+        self.assertEqual(self.asked(), "")
+        self.assertGreater(self.app._gh_watch["next"], self.t0 + sent2 + 15)
+        self.app._gh_watch = None
+        for later in (120, 200, 400, 900, 3000):
+            self.assertIsNone(self.step(sent + later))
+        self.assertEqual(self.asked(), "")                                  # four readings in all; version 0.9 took 32
+
+    def test_a_change_that_github_does_not_rebuild(self):
+        self.step(0)
+        sent, _ = self.send_more()
+        FakeGitHub.sha = "0" * 40                                           # GitHub lists nothing for what was sent
+        self.asked()
+        looks = [t for t in (k * 0.7 for k in range(1, 600)) if self.step(sent + t)]
+        self.assertEqual((len(looks), self.asked()), (5, "RRRRR"))
+        self.assertTrue(10 <= looks[0] < 11 and looks[-1] < 110, looks)
+        self.assertIsNone(self.app._gh_watch)
+
+    def test_of_its_own_accord_only_while_the_page_is_shown(self):
+        self.assertEqual(self.step(0), "full")
+        for t in (5, 300, 700, 3000):
+            self.assertIsNone(self.step(t))                                 # no page is shown: nobody would see it
+        self.assertEqual(self.step(3001, shown=True), "full")
+        self.assertIsNone(self.step(3300, shown=True))                      # five minutes later: not yet
+        self.assertIsNone(self.step(3590, shown=True))
+        self.assertEqual(self.step(3602, shown=True), "full")               # ten minutes later
+        self.assertEqual(self.asked(), "PRPRPR")
+        self.app.page_seen(True, False, now=self.t0 + 4300)
+        self.assertIsNone(self.step(4330))                                  # shown half a minute ago is not shown
+        self.assertEqual(self.step(4331, shown=True), "full")
+
+    def test_coming_back_to_the_page(self):
+        self.assertEqual(self.step(0), "full")
+        self.assertIsNone(self.step(40, shown=True, back=True))             # it looked less than a minute ago
+        self.assertIsNone(self.step(70, shown=True))                        # and the return is not kept for later
+        self.assertEqual(self.step(100, shown=True, back=True), "full")
+        self.assertIsNone(self.step(130, shown=True, back=True))
+        self.assertIsNone(self.step(110, shown=True, back=2))
+        self.assertEqual(self.step(135, shown=True, back=2), "full")        # back from GitHub's own pages: sooner
+        # With fewer than half of the hour's readings left: at most every five minutes.
+        FakeGitHub.left = 27
+        self.assertEqual(self.step(200, shown=True, back=True), "full")
+        self.assertEqual(self.app.github.left(self.t0 + 201)[:2], (25, 60))
+        self.assertIsNone(self.step(300, shown=True, back=True))
+        self.assertIsNone(self.step(490, shown=True, back=True))
+        self.assertEqual(self.step(510, shown=True, back=True), "full")
+        self.assertIsNone(self.app.state()["github"]["note"])
+        self.assertEqual(self.step(540, shown=True, back=2), "full")
+        # With fewer than 15 left the panel no longer looks of its own accord ...
+        FakeGitHub.left = 16
+        self.assertEqual(self.step(900, shown=True, back=True), "full")
+        self.asked()
+        for t in (1300, 1550, 1700):
+            self.assertIsNone(self.step(t, shown=True, back=True))
+        v = self.app.state()["github"]
+        self.assertIn("Only 14 of this hour's 60 readings", v["note"])
+        self.assertIn("only when you press Get latest or Send to GitHub", v["note"])
+        self.assertEqual((v["count"]["left"], v["count"]["of"]), (14, 60))
+        # ... but Get latest and Send are served,
+        self.app.do_action({"name": "get"})
+        self.assertEqual((self.step(1710), self.asked()), ("full", "PR"))
+        sent, _ = self.send_more(at=1720)
+        self.assertIsNone(self.step(sent + 5, shown=True, back=True))
+        self.assertEqual((self.step(sent + 10.5), self.asked()), ("runs", "R"))
+        self.assertEqual(self.app.github.left(self.t0 + 1750)[0], 11)
+        # and when the hour is over the panel looks as before.
+        self.app._gh_watch = None
+        self.assertIsNone(self.step(3500, shown=True))
+        self.assertEqual(self.step(3600, shown=True), "full")
+
+    def test_get_latest_asks_and_other_actions_do_not(self):
+        self.assertEqual(self.step(0), "full")
+        self.app.do_action({"name": "get"})
+        self.assertIsNone(self.step(5))                                     # it looked five seconds ago
+        self.assertIsNone(self.step(60))                                    # and that Get latest is done with
+        self.app.do_action({"name": "get"})
+        self.assertEqual(self.step(61), "full")
+        self.asked()
+        self.app.git.commit_time = lambda sha: time.time() - 3600           # (the changes on GitHub are not of this hour)
+        self.sb.write("notes.md", "first line\nmine\nedited\n")
+        for body in ({"name": "undo", "paths": ["notes.md"]}, {"name": "switch", "branch": "main"},
+                     {"name": "switch", "branch": "work-1"}, {"name": "newbranch", "branch": "work-9"}, {"name": "bringmain"}):
+            self.app.do_action(body)
+            self.assertIsNone(self.app._gh_ask, body)
+            self.assertIsNone(self.step(200), body)
+        self.sb.write("notes.md", "first line\nmine\nrecorded\n")
+        self.app.do_action({"name": "record", "paths": ["notes.md"], "message": "Recorded"})
+        self.assertIsNone(self.step(210))
+        self.assertEqual(self.asked(), "")
+
+    def test_when_the_hours_readings_are_used_up_the_panel_waits_for_githubs_time(self):
+        FakeGitHub.left, FakeGitHub.reset_in = 0, 1500
+        self.assertEqual(self.step(0, shown=True), "full")
+        gh = self.app.github
+        self.assertEqual(self.asked(), "P")                                 # refused at the first question: no second one
+        self.assertAlmostEqual(gh.wait_until - self.t0, 1502, delta=2)
+        v = self.app.state()["github"]
+        self.assertIn("limits how often its public information may be read: 60 times an hour from one internet address", v["error"])
+        self.assertIn("GitHub answers again at %s, and the panel will look then." % panel.hhmm(gh.wait_until), v["error"])
+        self.assertIn("Get latest and Send are not affected.", v["error"])
+        self.assertEqual((v["unseen"], v["rebuild"]["text"], v["note"]), ("Could not look", "Could not look", None))
+        # Until that time nothing is asked, whatever happens.
+        self.app.do_action({"name": "get"})
+        sent, r = self.send_more()
+        self.assertIn("cannot see the result at present", r["summary"])
+        for t in (10, 30, 100, 700, 1400, 1499):
+            self.assertIsNone(self.step(t, shown=True, back=True))
+        self.assertEqual(self.asked(), "")
+        self.assertIn("GitHub answers again at %s" % time.strftime("%H:%M:%S", time.localtime(gh.wait_until)), self.app.report())
+        # When it has come, the panel looks by itself.
+        FakeGitHub.left = 60
+        self.assertEqual((self.step(1505, shown=True), self.asked()), ("full", "PR"))
+        v = self.app.state()["github"]
+        self.assertEqual((v["error"], v["unseen"], v["pr"]["number"]), (None, None, 7))
+        self.assertEqual(v["count"]["left"], 58)
+
+    def test_githubs_time_comes_while_no_page_is_shown(self):
+        FakeGitHub.left, FakeGitHub.reset_in = 0, 300
+        self.assertEqual(self.step(0, shown=True), "full")
+        self.asked()
+        FakeGitHub.left = 60
+        self.assertIsNone(self.step(400))                                   # nobody is there to see it
+        self.assertIsNone(self.step(5000))
+        self.assertEqual((self.step(5001, shown=True), self.asked()), ("full", "PR"))
+
+    def test_a_pause_that_github_asks_for(self):
+        FakeGitHub.mode = "pause"                                           # "wait 90 seconds"
+        self.assertEqual(self.step(0, shown=True), "full")
+        gh = self.app.github
+        self.assertAlmostEqual(gh.wait_until - self.t0, 92, delta=1)
+        self.assertIn("has asked the panel to wait. The panel will look again at %s." % panel.hhmm(gh.wait_until), gh.data["error"])
+        self.assertIsNone(self.step(60, shown=True, back=True))
+        FakeGitHub.mode = "normal"
+        self.assertEqual(self.step(93, shown=True), "full")
+        self.assertIsNone(gh.data["error"])
+        # A refusal that names no time: a minute, and longer each time it happens again.
+        FakeGitHub.mode = "limited"
+        waits, t = [], 800
+        for _ in range(5):
+            self.assertEqual(self.step(t, shown=True), "full")
+            self.assertIn("limits how often", gh.data["error"])
+            waits.append(round(gh.wait_until - self.t0 - t))
+            self.assertIsNone(self.step(gh.wait_until - self.t0 - 1, shown=True, back=True))
+            t = gh.wait_until - self.t0 + 1
+        self.assertEqual(waits, [62, 122, 302, 602, 602])
+        FakeGitHub.mode = "normal"
+        self.assertEqual(self.step(t, shown=True), "full")
+        self.assertEqual((gh.data["error"], gh.refusals), (None, 0))
+
+    def test_a_question_that_github_would_refuse_is_not_put(self):
+        FakeGitHub.left = 3
+        self.assertEqual((self.step(0, shown=True), self.asked()), ("full", "PR"))      # two readings: one is left
+        self.assertEqual(self.app.github.left(self.t0 + 1)[0], 1)
+        self.app.do_action({"name": "get"})
+        self.assertEqual((self.step(100), self.asked()), ("full", ""))                  # two would be needed
+        self.assertIn("This hour's readings are used up.", self.app.github.data["error"])
+        self.assertAlmostEqual(self.app.github.wait_until - self.t0, 1802, delta=2)
+        self.assertEqual(self.app.state()["github"]["pr"]["number"], 7)                 # what was seen stays
+
+    def test_when_git_shows_that_something_changed_on_github(self):
+        self.assertEqual(self.step(0, shown=True), "full")
+        self.app._auto_fetch()
+        self.assertIsNone(self.app._gh_ask)                                 # nothing changed there
+        self.sb.other_commit("theirs.md", "x\n", "Theirs", branch="their-work", new_branch=True)
+        self.app._auto_fetch()
+        self.assertEqual(self.app._gh_ask, "changed")
+        self.assertIsNone(self.step(30, shown=True))                        # not within a minute of the last look,
+        self.assertIsNone(self.step(90))                                    # and not while no page is shown
+        self.asked()
+        self.assertEqual((self.step(95, shown=True), self.asked()), ("full", "PR"))
+        self.app._auto_fetch()
+        self.assertIsNone(self.app._gh_ask)
+        self.send_more()                                                    # what this Mac sends is no news to it
+        self.app._auto_fetch()
+        self.assertIsNone(self.app._gh_ask)
+
+    def test_a_rebuild_that_runs_when_the_panel_looks_is_followed_to_its_end(self):
+        # It was sent from elsewhere, or before the panel started.
+        FakeGitHub.mode = "running"                                         # one that began on 19 December: too long ago
+        self.assertEqual(self.step(0, shown=True), "full")
+        self.app.state()
+        self.assertIsNone(self.app._gh_watch)
+        FakeGitHub.began = time.time() - 40                                 # one that began 38 seconds ago
+        self.app.github.refresh()
+        self.assertEqual(self.app.state()["github"]["rebuild"]["state"], "running")     # the page shows it as running
+        w, base = self.app._gh_watch, time.time() - self.t0
+        self.assertEqual(w["sha"], FakeGitHub.sha)
+        self.assertEqual(w["times"], panel.watch_times())                   # nothing is known of earlier rebuilds
+        self.assertAlmostEqual(w["next"] - time.time(), 45 - 38, delta=2.5)
+        self.asked()
+        self.assertIsNone(self.step(base + 3))
+        self.assertEqual((self.step(base + 10), self.asked()), ("runs", "R"))
+        self.assertAlmostEqual(self.app._gh_watch["next"] - self.t0 - base, 75 - 38, delta=2.5)
+        FakeGitHub.mode = "normal"
+        self.assertIsNone(self.step(base + 30))
+        self.assertEqual((self.step(base + 40), self.asked()), ("runs", "R"))
+        self.assertIsNone(self.app._gh_watch)
+        self.assertEqual(self.app.state()["github"]["rebuild"]["state"], "passed")
+        self.assertIsNone(self.app._gh_watch)
+        # What the panel read a while ago is asked for at once.
+        FakeGitHub.mode, FakeGitHub.began = "running", time.time() - 40
+        self.app.github.refresh()
+        self.app.github.data["runs_seen"] -= 100
+        self.app.state()
+        self.assertLessEqual(self.app._gh_watch["next"], time.time())
+
+    def test_a_pull_request_that_was_just_opened_is_rebuilt_once_more(self):
+        # Opening a pull request makes GitHub rebuild the branch as the project would be after merging.
+        FakeGitHub.no_pulls = True
+        self.assertEqual(self.step(0, shown=True), "full")
+        self.assertIsNone(self.app.state()["github"]["pr"])
+        self.assertIsNone(self.app._gh_watch)
+        FakeGitHub.no_pulls = False                                         # it is opened on GitHub's page,
+        self.assertEqual((self.step(25, shown=True, back=2), self.asked()), ("full", "PRPR"))    # and the person comes back
+        v = self.app.state()["github"]
+        self.assertEqual((v["pr"]["number"], v["rebuild"]["state"], "merged" in v["rebuild"]), (7, "passed", False))
+        w = self.app._gh_watch                                              # GitHub does not list that rebuild yet
+        self.assertEqual((w["sha"], w["merged"]), (FakeGitHub.sha, True))
+        base = w["since"] - self.t0
+        self.assertEqual((self.step(base + 10.5), self.asked()), ("runs", "R"))
+        self.assertIsNotNone(self.app._gh_watch)                            # the rebuild of the change alone is not the one awaited
+        FakeGitHub.pull = "running"
+        self.assertEqual((self.step(base + 23), self.asked()), ("runs", "R"))
+        self.assertEqual(self.app.state()["github"]["rebuild"]["merged"], "running")
+        FakeGitHub.pull = "success"
+        self.assertIsNone(self.step(base + 50))
+        self.assertEqual((self.step(base + 60.5), self.asked()), ("runs", "R"))
+        self.assertIsNone(self.app._gh_watch)
+        v = self.app.state()["github"]["rebuild"]
+        self.assertEqual((v["state"], v["alone"], v["merged"]), ("passed", "passed", "passed"))
+        self.assertIsNone(self.app._gh_watch)
+        # GitHub makes no such rebuild when the branch and main changed the same lines: the panel does not wait for ever.
+        self.app._pr_opened[7] = self.t0 + 1000
+        FakeGitHub.pull = None
+        self.app.github.refresh()
+        self.app._follow_if_running(self.app.state()["github"], "work-1", FakeGitHub.sha, self.t0 + 1001)
+        base = self.app._gh_watch["since"] - self.t0
+        looks = [t for t in (k * 0.7 for k in range(1, 300)) if self.step(base + t)]
+        self.assertTrue(len(looks) <= 6 and looks[-1] < 110, looks)
+        self.assertIsNone(self.app._gh_watch)
+
+    def test_get_latest_that_brings_something_is_followed_by_a_look_and_by_its_rebuild(self):
+        # A pull request is merged on GitHub's page; the person presses Get latest seconds after a look.
+        self.assertEqual((self.step(0, shown=True), self.asked()), ("full", "PR"))
+        self.app.do_action({"name": "get"})
+        self.assertIsNone(self.step(4))                                     # nothing new came: no second look
+        self.sb.other_commit("theirs.md", "x\n", "Theirs", branch="work-1")
+        new = sh(["git", "rev-parse", "HEAD"], self.sb.other).strip()
+        self.assertIn("Brought 1 change", self.app.do_action({"name": "get"})["summary"])
+        self.assertEqual((self.step(8), self.asked()), ("full", "PR"))      # something new came: a look at once
+        v = self.app.state()["github"]
+        self.assertEqual((v["head"], v["rebuild"]["text"]), (new[:7], "None yet for this branch"))
+        w = self.app._gh_watch                                              # GitHub is about to list its rebuild
+        self.assertEqual(w["sha"], new)
+        base = w["next"] - self.t0
+        self.assertTrue(8 < base < 8 + 13, base)                            # so the panel asks again within seconds
+        self.assertEqual((self.step(base + 0.5), self.asked()), ("runs", "R"))
+        FakeGitHub.sha, FakeGitHub.mode = new, "running"
+        self.assertEqual((self.step(self.app._gh_watch["next"] - self.t0 + 0.5), self.asked()), ("runs", "R"))
+        self.assertEqual(self.app.state()["github"]["rebuild"]["state"], "running")
+        FakeGitHub.mode = "normal"
+        self.assertEqual((self.step(self.app._gh_watch["next"] - self.t0 + 0.5), self.asked()), ("runs", "R"))
+        self.assertIsNone(self.app._gh_watch)
+        self.assertEqual(self.app.state()["github"]["rebuild"]["state"], "passed")
+        # A change that GitHub never rebuilds is looked for once, and an old one not at all.
+        FakeGitHub.sha = "0" * 40
+        self.app.github.refresh()
+        self.app.state()
+        self.assertIsNone(self.app._gh_watch)                               # this one has had its turn
+        old = {"GIT_COMMITTER_DATE": "2026-12-01T12:00:00+0000", "GIT_AUTHOR_DATE": "2026-12-01T12:00:00+0000"}
+        with open(os.path.join(self.sb.other, "older.md"), "w") as f:
+            f.write("x\n")
+        sh(["git", "add", "-A"], self.sb.other)
+        sh(["git", "commit", "-q", "-m", "Recorded weeks ago"], self.sb.other, env=old)
+        sh(["git", "push", "-q", "origin", "HEAD"], self.sb.other)
+        self.app.do_action({"name": "get"})
+        self.assertEqual(self.app.state()["github"]["rebuild"]["text"], "None yet for this branch")
+        self.assertIsNone(self.app._gh_watch)
+
+    def test_a_repository_that_github_does_not_show_is_not_asked_about_again_and_again(self):
+        FakeGitHub.mode = "private"
+        self.assertEqual((self.step(0), self.asked()), ("full", "P"))
+        sent, _ = self.send_more()
+        self.assertEqual((self.step(sent + 10.5), self.asked()), ("full", "P"))
+        self.assertIsNone(self.app._gh_watch)                               # the answer would be the same each time
+        for t in (25, 60, 104, 300, 1000):
+            self.assertIsNone(self.step(sent + t))
+        self.assertEqual(self.asked(), "")
+
+    def test_a_look_that_does_not_reach_github_is_tried_again_sooner(self):
+        good, gh = self.app.github.api, self.app.github
+        gh.api = "http://127.0.0.1:9"                                       # nothing answers here
+        tried = [t for t in range(0, 1500, 7) if self.step(t, shown=True)]
+        self.assertEqual(tried, [0, 63, 189, 490, 1092])                    # after 1, 2, 5 and 10 minutes
+        self.assertEqual((self.asked(), gh.asks), ("", 0))                  # none of it reached GitHub, so none of it counts
+        self.assertIn("Could not reach GitHub's public information", gh.data["error"])
+        gh.api = good
+        self.assertIsNone(self.step(1600, shown=True))
+        self.assertEqual((self.step(1700, shown=True), self.asked()), ("full", "PR"))
+        self.assertEqual((gh.data["error"], gh.misses), (None, 0))
+        self.assertIsNone(self.step(2200, shown=True))                      # and every ten minutes again
+        self.assertEqual(self.step(2301, shown=True), "full")
+
+    def test_the_report_says_how_often_the_panel_asked(self):
+        FakeGitHub.left = 40
+        self.step(0)
+        rep = self.app.report()
+        self.assertIn("this panel asked 2 time(s) in the last hour, 2 since it started", rep)
+        self.assertIn("GitHub's count for this internet address: 38 of 60 left until", rep)
+        self.assertIn("pull requests and rebuilds last read: " + time.strftime("%H:%M:%S", time.localtime(self.t0)), rep)
+
+
 class WebTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1359,6 +1804,14 @@ class WebTests(unittest.TestCase):
         self.assertTrue(r3["ok"])
         self.assertEqual(self.sb.read(f["path"]), "mine\n")
         sh(["git", "checkout", "HEAD", "--", f["path"]], self.sb.work)
+
+    def test_the_page_says_when_it_is_shown(self):
+        # Of its own accord the panel reads GitHub's public information only while its page is shown.
+        self.app._page_shown = 0
+        self.assertEqual(self.call("/api/state")[0], 200)
+        self.assertEqual(self.app._page_shown, 0)
+        self.assertEqual(self.call("/api/state?shown=1&back=2&file=Preview.lean")[0], 200)
+        self.assertAlmostEqual(self.app._page_shown, time.time(), delta=5)
 
     def test_report(self):
         code, r = self.call("/api/report")

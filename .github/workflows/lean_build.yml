@@ -1,8 +1,10 @@
 name: Lean build
 
-# GitHub rebuilds the project from a clean copy after every push.
+# GitHub rebuilds the project from a clean copy after every push.  A pull request is
+# rebuilt a second time, as the project would be after merging it.
 on:
   push:
+  pull_request:
   workflow_dispatch:
 
 permissions:

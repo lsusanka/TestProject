@@ -359,7 +359,7 @@ class GitTests(unittest.TestCase):
         self.assertIsNone(st["next"])
         for body in ({"name": "get"}, {"name": "send"}, {"name": "record", "paths": ["notes.md"], "message": "x"},
                      {"name": "undo", "paths": ["notes.md"]}, {"name": "switch", "branch": "main"},
-                     {"name": "newbranch", "branch": "zz"}):
+                     {"name": "newbranch", "branch": "zz"}, {"name": "bringmain"}):
             r = self.act(body)
             self.assertFalse(r["ok"], body)
             self.assertIn("does not handle", r["summary"])
@@ -398,6 +398,177 @@ class GitTests(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    # ---- version 0.9: the work that waits on GitHub, and bringing main into a branch
+
+    def test_work_that_waits_on_github(self):
+        self.assertEqual(self.app.state()["git"]["waiting"], [])
+        # a branch whose last change is old, and one that is new
+        old = {"GIT_COMMITTER_DATE": "2020-01-01T12:00:00+0000", "GIT_AUTHOR_DATE": "2020-01-01T12:00:00+0000"}
+        sh(["git", "checkout", "-q", "-b", "old-work"], self.sb.other)
+        with open(os.path.join(self.sb.other, "old.md"), "w") as f:
+            f.write("old\n")
+        sh(["git", "add", "-A"], self.sb.other)
+        sh(["git", "commit", "-q", "-m", "Old"], self.sb.other, env=old)
+        sh(["git", "push", "-q", "-u", "origin", "HEAD"], self.sb.other)
+        sh(["git", "checkout", "-q", "main"], self.sb.other)
+        self.sb.other_commit("extra.md", "x\n", "Extra", branch="claude-work", new_branch=True)
+        self.sb.other_commit("extra.md", "x\ny\n", "More", branch="claude-work")
+        self.assertEqual(self.app.state()["git"]["waiting"], [])                  # not looked at GitHub yet
+        st = self.act({"name": "get"})["state"]["git"]
+        self.assertEqual([(w["name"], w["ahead"], w["author"], w["subject"]) for w in st["waiting"]],
+                         [("claude-work", 2, "Other Person", "More"), ("old-work", 1, "Other Person", "Old")])
+        self.assertEqual(st["waiting"][0]["sha"], sh(["git", "rev-parse", "claude-work"], self.sb.origin).strip())
+        self.assertEqual(st["waiting"][1]["time"], 1577880000)
+        self.assertLess(abs(st["waiting"][0]["time"] - time.time()), 600)
+        self.assertIsNone(st["default_ahead"])                # on main itself there is nothing to compare
+        # a branch of mine waits once it is on GitHub, not before
+        self.assertTrue(self.act({"name": "newbranch", "branch": "mine"})["ok"])
+        self.sb.write("notes.md", "first line\nmine\n")
+        self.act({"name": "record", "paths": ["notes.md"], "message": "Mine"})
+        self.assertEqual(sorted(w["name"] for w in self.app.state()["git"]["waiting"]), ["claude-work", "old-work"])
+        st = self.act({"name": "send"})["state"]["git"]
+        self.assertEqual(sorted(w["name"] for w in st["waiting"]), ["claude-work", "mine", "old-work"])
+        self.assertEqual([w["author"] for w in st["waiting"] if w["name"] == "mine"], ["Larry Tester"])
+        # merged into main on GitHub: it waits no longer
+        sh(["git", "checkout", "-q", "main"], self.sb.other)
+        sh(["git", "merge", "-q", "--no-ff", "-m", "Merge pull request #1", "claude-work"], self.sb.other)
+        sh(["git", "push", "-q", "origin", "main"], self.sb.other)
+        st = self.act({"name": "get"})["state"]["git"]
+        self.assertEqual(sorted(w["name"] for w in st["waiting"]), ["mine", "old-work"])
+        self.assertIn("claude-work", st["branches"]["remote"])              # still on GitHub, but it is in main now
+        rp = self.app.report()
+        self.assertIn("mine (1 change(s), last by Larry Tester)", rp)
+        self.assertIn("Compared with main on GitHub: main has 3 change(s) that this branch lacks; this branch has 1 that main lacks", rp)
+
+    def branch_and_main_both_move(self, their_path, their_text):
+        """A branch of mine with one recorded change, sent; then main gets a change from the other side."""
+        self.assertTrue(self.act({"name": "newbranch", "branch": "mine"})["ok"])
+        self.sb.write("notes.md", "first line\nmine\n")
+        self.assertTrue(self.act({"name": "record", "paths": ["notes.md"], "message": "Mine"})["ok"])
+        self.assertTrue(self.act({"name": "send"})["ok"])
+        self.sb.other_commit(their_path, their_text, "Theirs")
+
+    def test_bring_main_into_my_branch(self):
+        self.branch_and_main_both_move("other.md", "theirs\n")
+        da = self.app.state()["git"]["default_ahead"]
+        self.assertEqual((da["name"], da["count"], da["own"]), ("main", 0, 1))         # not looked at GitHub yet
+        r = self.act({"name": "get"})
+        self.assertEqual(r["summary"], "Nothing new on GitHub for this branch. main has 1 change(s) that this branch lacks: "
+                                       "see \"On GitHub\" at the left.")
+        st = r["state"]["git"]
+        da = st["default_ahead"]
+        self.assertEqual((st["behind"], da["count"], da["own"], [c["subject"] for c in da["commits"]]), (0, 1, 1, ["Theirs"]))
+        head = sh(["git", "rev-parse", "HEAD"], self.sb.work)
+        r = self.act({"name": "bringmain"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertIn("Brought 1 change(s) from main into mine", r["summary"])
+        self.assertIn("one more change of this branch", r["summary"])
+        self.assertIn("until you press Send to GitHub", r["summary"])
+        st = r["state"]["git"]
+        self.assertEqual((st["situation"]["code"], st["files"], st["ahead"], st["default_ahead"]["count"]), ("ok", [], 2, 0))
+        self.assertEqual(r["state"]["next"], "send")
+        self.assertEqual((self.sb.read("other.md"), self.sb.read("notes.md")), ("theirs\n", "first line\nmine\n"))
+        self.assertEqual(sh(["git", "log", "-1", "--format=%an|%s"], self.sb.work).strip(), "Larry Tester|Merge branch 'main' into mine")
+        self.assertEqual(sh(["git", "rev-parse", "HEAD^1"], self.sb.work), head)         # the branch's own history is kept
+        last = r["state"]["activity"][-1]
+        self.assertEqual(last["label"], "Bring main into this branch")
+        self.assertEqual([c["cmd"].split()[1] for c in last["commands"]], ["fetch", "merge"])
+        self.assertTrue(last["commands"][1]["cmd"].endswith(" origin/main"))
+        self.assertTrue(self.act({"name": "send"})["ok"])
+        self.assertEqual(sh(["git", "rev-parse", "mine"], self.sb.origin), sh(["git", "rev-parse", "HEAD"], self.sb.work))
+        r = self.act({"name": "bringmain"})
+        self.assertTrue(r["ok"])
+        self.assertIn("Nothing to bring", r["summary"])
+        # on main itself there is nothing to bring main into
+        self.assertTrue(self.act({"name": "switch", "branch": "main"})["ok"])
+        r = self.act({"name": "bringmain"})
+        self.assertFalse(r["ok"])
+        self.assertIn("you are on main itself", r["summary"])
+
+    def test_bring_main_into_a_branch_without_changes_of_its_own(self):
+        self.assertTrue(self.act({"name": "newbranch", "branch": "idle"})["ok"])
+        self.sb.other_commit("other.md", "theirs\n", "Theirs")
+        r = self.act({"name": "bringmain"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertIn("no changes of its own", r["summary"])
+        self.assertEqual(sh(["git", "rev-parse", "HEAD"], self.sb.work), sh(["git", "rev-parse", "main"], self.sb.origin))
+        self.assertEqual(sh(["git", "log", "-1", "--format=%s"], self.sb.work).strip(), "Theirs")      # nothing extra was recorded
+        self.assertEqual(self.g.status()["branch"], "idle")
+
+    def test_bring_main_is_withdrawn_when_both_changed_the_same_lines(self):
+        self.branch_and_main_both_move("notes.md", "first line\ntheirs instead\n")
+        head = sh(["git", "rev-parse", "HEAD"], self.sb.work)
+        r = self.act({"name": "bringmain"})
+        self.assertFalse(r["ok"])
+        self.assertIn("main and this branch changed the same place in notes.md", r["summary"])
+        self.assertIn("as it was before", r["summary"])
+        self.assertIn("Copy report for Claude", r["summary"])
+        # exactly as before: same change, same text, no half-finished operation
+        self.assertEqual(sh(["git", "rev-parse", "HEAD"], self.sb.work), head)
+        self.assertEqual(self.sb.read("notes.md"), "first line\nmine\n")
+        st = r["state"]["git"]
+        self.assertEqual((st["situation"]["code"], st["files"], st["default_ahead"]["count"]), ("ok", [], 1))
+        cmds = [c["cmd"] for e in r["state"]["activity"] for c in e["commands"]]
+        self.assertIn("git merge --abort", cmds)
+        self.assertFalse(os.path.exists(os.path.join(self.g.git_dir(), "MERGE_HEAD")))
+
+    def test_bring_main_refuses_what_it_cannot_do_safely(self):
+        self.branch_and_main_both_move("other.md", "theirs\n")
+        head = sh(["git", "rev-parse", "HEAD"], self.sb.work)
+        # an edit that is not recorded
+        self.sb.write("notes.md", "first line\nmine\nnot recorded\n")
+        r = self.act({"name": "bringmain"})
+        self.assertFalse(r["ok"])
+        self.assertIn("not recorded yet (notes.md)", r["summary"])
+        self.assertTrue(self.act({"name": "undo", "paths": ["notes.md"]})["ok"])
+        # a new file of mine that has the name of a file main brings
+        self.sb.write("other.md", "mine, new\n")
+        r = self.act({"name": "bringmain"})
+        self.assertFalse(r["ok"])
+        self.assertIn("new and not recorded (other.md)", r["summary"])
+        self.assertEqual(self.sb.read("other.md"), "mine, new\n")
+        self.assertEqual((r["state"]["git"]["situation"]["code"], sh(["git", "rev-parse", "HEAD"], self.sb.work)), ("ok", head))
+        os.unlink(os.path.join(self.sb.work, "other.md"))
+        # GitHub has changes of this very branch that this Mac lacks
+        self.sb.other_commit("third.md", "x\n", "Theirs, on my branch", branch="mine")
+        r = self.act({"name": "bringmain"})
+        self.assertFalse(r["ok"])
+        self.assertIn("Press Get latest first", r["summary"])
+        self.assertEqual(sh(["git", "rev-parse", "HEAD"], self.sb.work), head)
+        self.assertTrue(self.act({"name": "get"})["ok"])
+        r = self.act({"name": "bringmain"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertEqual((self.sb.read("other.md"), self.sb.read("third.md")), ("theirs\n", "x\n"))
+
+    def test_bring_main_needs_my_name_when_it_records(self):
+        self.branch_and_main_both_move("other.md", "theirs\n")
+        head = sh(["git", "rev-parse", "HEAD"], self.sb.work)
+        sh(["git", "config", "--unset", "user.name"], self.sb.work)
+        sh(["git", "config", "--unset", "user.email"], self.sb.work)
+        empty = os.path.join(self.sb.home, "empty-gitconfig")
+        open(empty, "w").close()
+        old = {k: os.environ.get(k) for k in ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")}
+        os.environ.update({"HOME": self.sb.home, "XDG_CONFIG_HOME": self.sb.home, "GIT_CONFIG_NOSYSTEM": "1",
+                           "GIT_CONFIG_GLOBAL": empty})
+        try:
+            r = self.act({"name": "bringmain"})
+            self.assertFalse(r["ok"])
+            self.assertIn("user.name", r["summary"])
+            self.assertEqual(sh(["git", "rev-parse", "HEAD"], self.sb.work), head)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_branch_removed_on_github_has_nothing_to_bring(self):
+        self.branch_and_main_both_move("other.md", "theirs\n")
+        sh(["git", "branch", "-D", "mine"], self.sb.origin)
+        r = self.act({"name": "bringmain"})
+        self.assertFalse(r["ok"])
+        self.assertIn("no longer on GitHub", r["summary"])
 
 
 class VersionTests(unittest.TestCase):
@@ -495,6 +666,37 @@ class VersionTests(unittest.TestCase):
             page = f.read()
         self.assertIn('id="panelVersion"', page)
         self.assertIn('id="panelNewer"', page)
+
+
+
+class PageTests(unittest.TestCase):
+    """The page's frame and the page's program fit together."""
+
+    def setUp(self):
+        with open(os.path.join(PANEL_DIR, "page", "index.html"), encoding="utf-8") as f:
+            self.html = f.read()
+        with open(os.path.join(PANEL_DIR, "page", "app.js"), encoding="utf-8") as f:
+            self.js = f.read()
+
+    def test_every_place_the_program_reaches_for_exists(self):
+        import re as _re
+        made_by_the_program = {"mathlibPhase", "mathlibBar", "mathlibBtn", "stopped", "live", "dlgBranch", "dlgMessage",
+                               "defaultAhead", "bringMain", "waitingHead"}
+        for name in sorted(set(_re.findall(r'\$\("([A-Za-z]+)"\)', self.js))):
+            if name not in made_by_the_program:
+                self.assertIn('id="%s"' % name, self.html, name)
+
+    def test_a_dialog_never_answers_with_a_bare_text(self):
+        # Up to version 0.8 "Start a new branch" in the Branch menu answered with the name itself.  The box
+        # takes a text for a complaint, showed the name under the field and stayed open.  (Found 28 December 2026.)
+        self.assertNotIn("? input.value.trim() :", self.js)
+        self.assertIn("branch: pick.name", self.js)
+
+    def test_version_0_9_has_its_places(self):
+        self.assertIn('id="copyLineBtn"', self.html)
+        self.assertIn("Copy this line for Claude", self.html)
+        for word in ("bringMainFlow", "lineForClaude", "waitingRow", '"bringmain"'):
+            self.assertIn(word, self.js)
 
 
 class ProjectTests(unittest.TestCase):
@@ -887,6 +1089,7 @@ class RemoteTroubleTests(unittest.TestCase):
 
 class FakeGitHub(http.server.BaseHTTPRequestHandler):
     mode = "normal"
+    pull = None             # how the rebuild of the pull request ended ("success", "failure", "running"), if there is one
     sha = ""
     hits = 0
 
@@ -910,6 +1113,14 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
                      "name": "Lean build", "event": "push"}]
             if FakeGitHub.mode == "running":
                 runs[0].update(status="in_progress", conclusion=None, updated_at="2026-12-19T00:00:20Z")
+            if FakeGitHub.pull:
+                # The same change, rebuilt as the project would be after merging its pull request.  Newest first.
+                done = FakeGitHub.pull != "running"
+                runs.insert(0, {"head_branch": "work-1", "head_sha": FakeGitHub.sha,
+                                "status": "completed" if done else "in_progress", "conclusion": FakeGitHub.pull if done else None,
+                                "html_url": "https://github.com/o/r/actions/runs/2", "created_at": "2026-12-19T00:05:00Z",
+                                "run_started_at": "2026-12-19T00:05:01Z", "updated_at": "2026-12-19T00:05:41Z",
+                                "name": "Lean build", "event": "pull_request"})
             return self.reply(200, {"workflow_runs": runs})
         return self.reply(404, {})
 
@@ -943,7 +1154,7 @@ class GitHubTests(unittest.TestCase):
         # the address of the stand-in looks like GitHub's to the panel
         self.app.git.remote_url = lambda: "https://github.com/o/r.git"
         FakeGitHub.sha = sh(["git", "rev-parse", "HEAD"], self.sb.work).strip()
-        FakeGitHub.mode = "normal"
+        FakeGitHub.mode, FakeGitHub.pull = "normal", None
 
     def tearDown(self):
         os.environ.pop("PANEL_GITHUB_API", None)
@@ -980,6 +1191,37 @@ class GitHubTests(unittest.TestCase):
         # a commit GitHub has not rebuilt
         FakeGitHub.sha = "0" * 40
         self.assertEqual(self.view()["rebuild"]["state"], "none")
+
+    def test_a_pull_request_is_rebuilt_twice(self):
+        # GitHub rebuilds the change as it was sent, and as the project would be after merging.
+        v = self.view()
+        self.assertNotIn("merged", v["rebuild"])
+        self.assertEqual(v["builds"], {FakeGitHub.sha: "passed"})
+        FakeGitHub.pull = "success"
+        v = self.view()["rebuild"]
+        self.assertEqual((v["state"], v["alone"], v["merged"], v["into"]), ("passed", "passed", "passed", "main"))
+        self.assertEqual((v["seconds"], v["url"]), (40, "https://github.com/o/r/actions/runs/2"))       # the one that ended last
+        FakeGitHub.pull = "running"
+        v = self.view()["rebuild"]
+        self.assertEqual((v["state"], v["text"], v["alone"], v["merged"]), ("running", "Running", "passed", "running"))
+        self.assertEqual(v["started"], panel.iso_epoch("2026-12-19T00:05:01Z"))
+        self.assertNotIn("seconds", v)
+        FakeGitHub.pull = "failure"
+        v = self.view()
+        self.assertEqual((v["rebuild"]["state"], v["rebuild"]["text"], v["rebuild"]["alone"], v["rebuild"]["merged"]),
+                         ("failed", "Failed", "passed", "failed"))
+        self.assertEqual(v["rebuild"]["url"], "https://github.com/o/r/actions/runs/2")                  # GitHub's account of the failure
+        self.assertEqual(v["builds"], {FakeGitHub.sha: "failed"})
+        FakeGitHub.mode, FakeGitHub.pull = "failed", "success"
+        v = self.view()["rebuild"]
+        self.assertEqual((v["state"], v["alone"], v["merged"], v["url"]),
+                         ("failed", "failed", "passed", "https://github.com/o/r/actions/runs/1"))
+        # A rebuild that ran when GitHub was last seen is not shown as running once GitHub cannot be read.
+        FakeGitHub.mode, FakeGitHub.pull = "normal", "running"
+        self.assertEqual(self.view()["builds"], {FakeGitHub.sha: "running"})
+        self.app.github.api = "http://127.0.0.1:9"
+        v = self.view()
+        self.assertEqual((v["rebuild"]["text"], v["builds"]), ("Could not look", {}))
 
     def test_private_and_limited(self):
         FakeGitHub.mode = "private"
@@ -1209,6 +1451,9 @@ class LeanTests(unittest.TestCase):
                           ("Preview.left_inv_is_right_inv", "proved", []), ("Preview.e_is_right_id", "proved", []),
                           ("Preview.left_group", "proved", [])])
         self.assertEqual([x["line"] for x in r["results"]][1:], [26, 42, 58, 74])
+        # where each result begins and ends: line 51 lies in left_inv_is_right_inv and in no other
+        self.assertTrue(all(x["start"] <= x["line"] <= x["end"] for x in r["results"]))
+        self.assertEqual([x["short"] for x in r["results"] if x["start"] <= 50 <= x["end"]], ["left_inv_is_right_inv"])
         def shown(line1):
             g = self.check(path, text, line=line1 - 1)["goals"]
             return [(b["title"], b["kind"], [x.splitlines()[-1] for x in b["goals"]]) for b in g["blocks"]]

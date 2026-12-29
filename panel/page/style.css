@@ -144,6 +144,17 @@ aside section { margin-bottom: 16px; }
 .commit { font-size: 12px; padding: 3px 0; border-top: 1px solid var(--line); }
 .commit:first-child { border-top: none; }
 .commit .who { color: var(--muted); }
+/* the work that waits on GitHub */
+.waiting { padding: 4px 0; border-top: 1px solid var(--line); }
+.waiting .name { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.waiting.current .name { font-weight: 600; }
+.waiting .here { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; font-weight: 400; font-size: 11px; color: var(--muted); margin-left: 6px; white-space: nowrap; }
+.waiting .sub { font-size: 11.5px; color: var(--muted); }
+.waiting .sub .bad { color: var(--bad); font-weight: 600; }
+.headrow { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.headrow h2 { margin: 0; }
+.headrow button { font-size: 12px; white-space: nowrap; padding: 2px 9px; }
+#dialog .commits { margin: 0 0 10px; max-height: 26vh; overflow: auto; }
 
 /* Lean panel */
 .goalblock { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); margin-bottom: 8px; }

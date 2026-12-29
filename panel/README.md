@@ -1,6 +1,6 @@
 # Lean panel
 
-One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.8, 26 December 2026. Written by Claude at Larry's request.
+One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.9, 28 December 2026. Written by Claude at Larry's request.
 
 It is a second, narrower front panel over the same two programs that VS Code drives: Git, which talks to GitHub, and Lean. VS Code does not need to be open. Close a file in VS Code before you edit it in the panel, so that two editors do not hold different versions.
 
@@ -28,10 +28,10 @@ If macOS asks whether `python3` may accept incoming network connections, either 
 
 - **Top row.** The project, the branch you are on, and five boxes: what is waiting on your Mac, what is new on GitHub, GitHub's last rebuild of this branch, the pull request of this branch, and Lean. A box that reads "Could not look" means that the panel could not reach GitHub, not that there is nothing there. The reason stands in the left column, under **On GitHub**.
 - **Buttons.** The button for the natural next step is coloured.
-- **Left.** The results (theorems, definitions) of the open file with their state, the files, GitHub's side, and the latest recorded changes.
+- **Left.** The results (theorems, definitions) of the open file with their state, the files, GitHub's side with the work that waits there, and the latest recorded changes.
 - **Middle.** The file. You can edit Lean files and text files. Lean rechecks as you type, without saving.
-- **Right.** What Lean knows before and after the line the cursor is on, and Lean's messages.
-- **Bottom.** The last action, and at the right the version of the panel that is running, for example "Lean panel 0.8 (26 December 2026)". **Show commands** lists every command the panel ran and what it answered. **Sound** and **Notifications** are explained in the next section.
+- **Right.** What Lean knows before and after the line the cursor is on, and Lean's messages. **Copy this line for Claude** is explained under "Reading a proof".
+- **Bottom.** The last action, and at the right the version of the panel that is running, for example "Lean panel 0.9 (28 December 2026)". **Show commands** lists every command the panel ran and what it answered. **Sound** and **Notifications** are explained in the next section.
 
 The marks in the list of results:
 
@@ -68,12 +68,31 @@ The panel asks GitHub every 15 seconds while a rebuild runs, so its end can show
 | Send to GitHub | Copies your recorded changes to GitHub. Git calls this a push | `git push -u origin BRANCH` |
 | Undo my edits | Puts chosen files back as last recorded | `git checkout HEAD -- FILE` |
 | Branch | Switches branch, or starts a new one | `git checkout BRANCH`, `git checkout -b NEW` |
+| Bring main into this branch (at the left under **On GitHub**, and in the Branch menu, when `main` holds changes that your branch lacks) | Brings the changes of `main`, as GitHub has them, into the branch you are on | `git fetch --prune origin`, then `git merge origin/main` |
 | Copy report for Claude | Copies a description of the state and of the last commands, for pasting into a chat | `git status`, `git --version`, `lake --version` |
+| Copy this line for Claude (above the right column) | Copies the line the cursor is on, with what Lean says about it, for pasting into a chat | none |
 | Fetch Mathlib (in the yellow band, only while Mathlib's compiled files are missing) | Fetches Mathlib's compiled files from Mathlib's server | `curl -I https://cache.mathlib.org/` to ask whether the server answers, then `lake exe cache get` |
 
 A change of yours passes through four states: edited, saved, recorded, sent. The box "Your Mac" says how much is waiting in each.
 
 If your Mac and GitHub have both recorded changes, **Get latest** offers to put yours after GitHub's (`git rebase`). If both changed the same lines, Git cannot do that by itself. The panel then withdraws the attempt (`git rebase --abort`) and leaves everything as it was.
+
+## Working beside others
+
+Several people, and Claude, each send branches to GitHub. Three things on the page are about that.
+
+**Waiting on GitHub.** At the left, under **On GitHub**, the page lists every branch on GitHub whose changes `main` does not hold yet: the work that waits for a decision. For each it says how many changes it has, who made the last one and when, how GitHub's rebuild of it ended, and its pull request if it has one. Click a name to open that branch in the panel. Branches that are already in `main` are only counted. The list comes from Git itself and is as fresh as the last look at GitHub: **Get latest** looks, and the panel looks by itself every five minutes. The rebuild and the pull request come from GitHub's public information.
+
+**Bring main into this branch.** While you work on a branch, `main` can move on, because someone's pull request is merged. The page then says so under **On GitHub**: "main has 2 changes that this branch lacks", with the link **Bring them into this branch**. The Branch menu has the same entry, and **Get latest** mentions it. Use it when you want to build on what has arrived in `main`, or when GitHub's rebuild of your pull request fails after merging.
+
+- The panel first shows the changes that would come, and asks.
+- It then combines them with your branch on your Mac (`git merge`) and records the result as one more change of your branch, with your name. Nothing goes to GitHub until you press **Send to GitHub**. A branch without changes of its own simply moves up to where `main` stands.
+- If `main` and your branch changed the same lines, Git cannot combine them by itself. The panel then withdraws the attempt (`git merge --abort`), leaves everything as it was, and names the file. Bringing the two together by hand is work for VS Code or for Claude.
+- It refuses, and changes nothing, while you have changes that are not recorded, and while GitHub holds changes of your branch that your Mac lacks (press **Get latest** first).
+
+Two people who each add lines at the end of the same file have changed the same place. So keep a log file of your own, by person or by session, and do not add to a shared one from two branches at once.
+
+**Two rebuilds of a pull request.** GitHub rebuilds every change that is sent, as it was sent. For a branch with a pull request it also rebuilds the project as it would be after merging into `main`. The box **GitHub's rebuild** reads "Passed" only when both passed, and the line below says which is meant: "alone and merged into main", or for example "merged into main it fails; alone it passed". Two limits. GitHub makes the merged rebuild when the pull request is opened and at each later **Send to GitHub**, not when `main` moves on afterwards. And when `main` and the branch changed the same lines, GitHub makes no merged rebuild at all; the pull request's page then says that the branch has conflicts.
 
 ## A project that uses Mathlib
 
@@ -93,18 +112,20 @@ Click a line of a proof. The right column shows what is known and what remains t
 - For a line that ends a statement with `:= by`, or a step of a `calc` chain proved with `by`, the panel shows what has to be shown after `:=`.
 - For a step proved by a single formula there is no before and after, and the panel says so.
 
+**Copy this line for Claude**, above that column, puts on the clipboard what a question about a line needs: the file and line, the lines of the result around it, what Lean knows before and after the line, Lean's messages about those lines, and whether the text is on GitHub yet or only on your Mac. Paste it into your chat and add your question. For a file that is not a Lean file it copies the lines alone.
+
 ## Typing symbols
 
 As in VS Code: type a backslash and a name. `\otimes` gives ⊗, `\to` and a space give →, `\<>` gives ⟨⟩. Tab completes a name. When the cursor is beside a symbol, the line above the file says how that symbol is typed.
 
 ## What the panel never does
 
-- It never adds a change of yours to `main`. On `main`, **Record my change** asks for the name of a new branch, and **Send to GitHub** refuses.
+- It never adds a change of yours to `main`. On `main`, **Record my change** asks for the name of a new branch, and **Send to GitHub** refuses. (**Bring main into this branch** goes the other way: it changes your branch, never `main`.)
 - It never merges a pull request. That stays on GitHub's page, as your joint decision.
 - It never deletes a file or a branch.
 - It never reads, stores or shows your GitHub token. Git fetches it from the keychain, as before.
 - It listens only on this computer (address `127.0.0.1`), and each start makes a new key that the page must present.
-- It changes things only through the commands in the table above and `git rebase`. To read the state it also runs Git's reading commands (`git status`, `git log`, `git diff`, `git for-each-ref`, `git ls-files`, `git rev-parse`, `git rev-list`, `git config --get`), Lean's own server (`lake serve`), and `curl` for GitHub's public information about pull requests and rebuilds.
+- It changes things only through the commands in the table above and `git rebase`, and it withdraws a failed attempt with `git rebase --abort` or `git merge --abort`. To read the state it also runs Git's reading commands (`git status`, `git log`, `git diff`, `git for-each-ref`, `git ls-files`, `git rev-parse`, `git rev-list`, `git config --get`), Lean's own server (`lake serve`), and `curl` for GitHub's public information about pull requests and rebuilds.
 
 When Git is in a state the panel does not know (a half-finished merge, a conflict, no branch), every button refuses and the page says so. Press **Copy report for Claude** and paste the report into your chat.
 
@@ -115,7 +136,7 @@ When Git is in a state the panel does not know (a half-finished merge, a conflic
 - The panel cannot tell a complete set of Mathlib's compiled files from one that another program left half unpacked. It knows of a fetch that it began itself and that did not finish.
 - Notifications depend on the browser and on macOS allowing them; the panel can only ask.
 - New files cannot be created in the panel.
-- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Also with two projects that use Mathlib (Lean 4.35.0 and 4.37.0-rc2). On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. On 23 December 2026 it was started, from inside the project, on a Mac with an Apple chip. On 24 and 25 December 2026 it went through Save, Record and Send, and through a trial with a project that uses Mathlib, on that Mac and on a second Intel Mac (macOS Sonoma, Firefox). The signals for waits and Fetch Mathlib (version 0.6) were tested on Linux with Chrome, the fetch also against Mathlib's own server. On 26 December 2026 they were tried on the Mac with the Apple chip, in Firefox: Lean's waits, Fetch Mathlib and the tab's title. The signal for GitHub's rebuild has not been seen on a Mac yet. Version 0.7 (the sound, and corrections to the waits) and version 0.8 (the version on the page) were tested on Linux with Chrome; the sound was also heard on two Macs, in Firefox. Not yet tried in Safari.
+- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Also with two projects that use Mathlib (Lean 4.35.0 and 4.37.0-rc2). On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. On 23 December 2026 it was started, from inside the project, on a Mac with an Apple chip. On 24 and 25 December 2026 it went through Save, Record and Send, and through a trial with a project that uses Mathlib, on that Mac and on a second Intel Mac (macOS Sonoma, Firefox). The signals for waits and Fetch Mathlib (version 0.6) were tested on Linux with Chrome, the fetch also against Mathlib's own server. On 26 December 2026 they were tried on the Mac with the Apple chip, in Firefox: Lean's waits, Fetch Mathlib and the tab's title. The signal for GitHub's rebuild has not been seen on a Mac yet. Version 0.7 (the sound, and corrections to the waits) and version 0.8 (the version on the page) were tested on Linux with Chrome; the sound was also heard on two Macs, in Firefox. Version 0.9 (the work that waits, bringing `main` into a branch, the two rebuilds, Copy this line for Claude) was tested on Linux with Chrome against a stand-in for GitHub; it has not run on a Mac yet. Not yet tried in Safari.
 
 ## For whoever maintains it
 

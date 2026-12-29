@@ -29,7 +29,7 @@ import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.8 (26 December 2026)"
+VERSION = "0.9 (28 December 2026)"
 PROGRAM = os.path.abspath(__file__)
 HERE = os.path.dirname(PROGRAM)
 PAGE_DIR = os.path.join(HERE, "page")
@@ -428,6 +428,56 @@ class Git:
                 out.append({"sha": f[0], "author": f[1], "when": f[2], "subject": f[3]})
         return out
 
+    def default_ahead(self, st):
+        """What the default branch, as it stands on GitHub, holds and the branch you are on lacks.
+
+        None on the default branch itself, and when GitHub's copy of it has not been seen.
+        `count`: its changes that this branch lacks; `own`: this branch's changes that it lacks."""
+        if not st.get("branch") or st.get("on_default") or not st.get("default"):
+            return None
+        base = "origin/" + st["default"]
+        if not self.ref_exists("refs/remotes/" + base):
+            return None
+        c = self.git("rev-list", "--left-right", "--count", "HEAD..." + base, background=True)
+        f = c["out"].split()
+        if c["code"] != 0 or len(f) != 2:
+            return None
+        own, count = int(f[0]), int(f[1])
+        return {"name": st["default"], "count": count, "own": own,
+                "commits": self.commits("HEAD.." + base, n=6) if count else []}
+
+    def waiting(self, default):
+        """Branches on GitHub with changes that the default branch does not hold yet: the work that waits.
+
+        Known from Git alone, as of the last look at GitHub.  Newest first."""
+        base = "refs/remotes/origin/" + default
+        if not self.ref_exists(base):
+            return []
+        r = self.git("for-each-ref", "--no-merged=" + base, "--sort=-committerdate",
+                     "--format=%(refname)%00%(objectname)%00%(authorname)%00%(committerdate:unix)%00%(subject)",
+                     "refs/remotes/origin", background=True)
+        out = []
+        for line in r["out"].splitlines():
+            f = line.split("\0")
+            if len(f) < 5 or not f[0].startswith("refs/remotes/origin/"):
+                continue
+            name = f[0][len("refs/remotes/origin/"):]
+            if name in ("HEAD", default):
+                continue
+            n = self.git("rev-list", "--count", base + ".." + f[0], background=True)
+            try:
+                ahead = int(n["out"].strip())
+            except ValueError:
+                ahead = 0
+            try:
+                when = int(f[3])
+            except ValueError:
+                when = None
+            out.append({"name": name, "sha": f[1], "author": f[2], "time": when, "subject": f[4], "ahead": ahead})
+            if len(out) >= 20:
+                break
+        return out
+
     def status(self):
         st = {"ok": True, "branch": None, "oid": None, "upstream": None, "ahead": 0, "behind": 0,
               "gone": False, "files": [], "situation": {"code": "ok", "text": ""}}
@@ -560,6 +610,13 @@ class Git:
         self.last_fetch = {"time": time.time(), "ok": ok, "text": "" if ok else explain_remote_error(r)}
         return self.last_fetch
 
+    def _default_note(self):
+        """A sentence for the end of Get latest's answer, when the default branch has moved on."""
+        da = self.default_ahead(self.status())
+        if not da or not da["count"]:
+            return ""
+        return " %s has %d change(s) that this branch lacks: see \"On GitHub\" at the left." % (da["name"], da["count"])
+
     def get_latest(self, rec):
         st = self.status()
         if st["situation"]["code"] in BLOCKING:
@@ -574,9 +631,10 @@ class Git:
         if st["gone"]:
             return {"ok": False, "summary": SITUATION_TEXT["gone"] + extra}
         if not st["upstream"]:
-            return {"ok": True, "summary": "This branch exists only on your Mac so far, so there is nothing to bring." + extra}
+            return {"ok": True, "summary": "This branch exists only on your Mac so far, so there is nothing to bring." + extra
+                    + self._default_note()}
         if st["behind"] == 0:
-            return {"ok": True, "summary": "Nothing new on GitHub for this branch." + extra}
+            return {"ok": True, "summary": "Nothing new on GitHub for this branch." + extra + self._default_note()}
         if st["ahead"] > 0:
             return {"ok": False, "offer": "replay", "summary":
                     "Not brought yet: your Mac has %d recorded change(s) that GitHub lacks, and GitHub has %d that your Mac lacks. "
@@ -593,7 +651,7 @@ class Git:
                         % (st["behind"], "a file" if len(files) == 1 else "files", ", ".join(files) or "see below")}
             return {"ok": False, "summary": "Git could not bring the changes: "
                     + (r["err"].strip() or r["out"].strip()).splitlines()[0] + ASK_CLAUDE}
-        return {"ok": True, "summary": "Brought %d change(s) from GitHub to your Mac.%s" % (len(incoming), extra),
+        return {"ok": True, "summary": "Brought %d change(s) from GitHub to your Mac.%s%s" % (len(incoming), extra, self._default_note()),
                 "detail": {"commits": incoming}, "files_changed": True}
 
     def replay(self, rec):
@@ -630,6 +688,81 @@ class Git:
             return {"ok": False, "summary": "Git could not do it by itself: %s. The attempt was withdrawn and everything is "
                     "as it was before.%s" % (why, ASK_CLAUDE.replace(" Nothing has been changed.", ""))}
         return {"ok": False, "summary": "The attempt failed and could not be withdrawn cleanly." + ASK_CLAUDE.replace(" Nothing has been changed.", "")}
+
+    def bring_default(self, rec):
+        """Bring the default branch, as it stands on GitHub, into the branch you are on (git merge).
+
+        If the two changed the same lines Git cannot do it by itself; the attempt is then
+        withdrawn and everything is left exactly as it was.
+        """
+        st = self.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": st["situation"]["text"] + ASK_CLAUDE}
+        d = st["default"]
+        if st["on_default"]:
+            return {"ok": False, "summary": "Nothing to do: you are on %s itself. Get latest brings its new changes." % d}
+        f = self.fetch(rec)
+        if not f["ok"]:
+            return {"ok": False, "summary": "Not done. " + f["text"]}
+        st = self.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": st["situation"]["text"] + ASK_CLAUDE}
+        if st["gone"]:
+            return {"ok": False, "summary": SITUATION_TEXT["gone"]}
+        if st["upstream"] and st["behind"] > 0:
+            return {"ok": False, "summary": "Not done: GitHub has changes of this branch that your Mac lacks. "
+                    "Press Get latest first, then try again. Nothing has been changed."}
+        news = self.default_ahead(st)
+        if news is None:
+            return {"ok": False, "summary": "Not done: the panel does not see a branch named %s on GitHub." % d}
+        if news["count"] == 0:
+            return {"ok": True, "summary": "Nothing to bring: this branch already holds everything that %s holds on GitHub." % d}
+        edited = [x["path"] for x in st["files"] if x["kind"] != "new"]
+        if edited:
+            return {"ok": False, "summary": "Not done: you have changes that are not recorded yet (%s). "
+                    "Record or undo them first. Nothing has been changed." % ", ".join(edited)}
+        if news["own"] > 0:
+            ident = self.identity(refresh=True)
+            if not ident["name"] or not ident["email"]:
+                return {"ok": False, "summary":
+                        "Not done: the result is recorded with your name, and Git does not know your name and address yet. "
+                        "Run these two lines once in a terminal, with your own name and address: "
+                        "git config --global user.name \"Your Name\"   and   git config --global user.email \"your-address\""}
+        orig, n, branch = self.rev("HEAD"), news["count"], st["branch"]
+        r = self.git("merge", "--no-edit", "-m", "Merge branch '%s' into %s" % (d, branch), "origin/" + d,
+                     record=rec, timeout=180)
+        if r["code"] == 0:
+            if news["own"] > 0:
+                how = "The result is recorded as one more change of this branch. It is on your Mac only, until you press Send to GitHub."
+            else:
+                how = "The branch had no changes of its own, so it now stands where %s stands." % d
+                if st["upstream"]:
+                    how += " On GitHub the branch is as it was, until you press Send to GitHub."
+            return {"ok": True, "files_changed": True, "summary": "Brought %d change(s) from %s into %s. %s" % (n, d, branch, how)}
+        text = r["out"] + "\n" + r["err"]
+        gd = self.git_dir()
+        begun = bool(gd) and os.path.exists(os.path.join(gd, "MERGE_HEAD"))
+        if not begun and "would be overwritten" in text:
+            files = [l.strip() for l in text.splitlines() if l.startswith("\t")]
+            return {"ok": False, "summary":
+                    "Not done: %s brings %s that you also have on your Mac, new and not recorded (%s). "
+                    "Record your own, or move it out of the project, then try again. Nothing has been changed."
+                    % (d, "a file" if len(files) == 1 else "files", ", ".join(files) or "see the commands")}
+        files = set(re.findall(r"Merge conflict in (.+)", text))
+        if begun:
+            u = self.git("diff", "--name-only", "--diff-filter=U", "-z", background=True)
+            files |= {p for p in u["out"].split("\0") if p}
+            self.git("merge", "--abort", record=rec, timeout=60)
+        after = self.status()
+        if self.rev("HEAD") == orig and after["situation"]["code"] not in BLOCKING \
+                and not [x for x in after["files"] if x["kind"] != "new"]:
+            why = ("%s and this branch changed the same place in %s" % (d, ", ".join(sorted(files)))) if files else \
+                (r["err"].strip() or r["out"].strip() or "no reason given").splitlines()[0]
+            return {"ok": False, "summary": "Git could not do it by itself: %s. The attempt was withdrawn and everything is "
+                    "as it was before. Bringing the two together by hand is work for VS Code or for Claude: "
+                    "press \"Copy report for Claude\" and paste the report into your chat." % why}
+        return {"ok": False, "summary": "The attempt failed and could not be withdrawn cleanly."
+                + ASK_CLAUDE.replace(" Nothing has been changed.", "")}
 
     def check_branch_name(self, name):
         if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,80}$", name or ""):
@@ -1242,7 +1375,7 @@ class Lean:
                 axioms, known = [], True
             extra = [a for a in (axioms or []) if a not in STANDARD_AXIOMS and a != "sorryAx"]
             item = {"name": decl["full"], "short": decl["name"], "kind": decl["kind"], "line": decl["line"],
-                    "axioms": axioms, "uses": []}
+                    "start": decl["start"], "end": decl["end"], "axioms": axioms, "uses": []}
             body = "\n".join(lines[decl["start"]:decl["end"] + 1])
             if has_error:
                 item["status"] = "error"
@@ -1441,6 +1574,36 @@ class GitHub:
             self.data = d
             return d
 
+    @staticmethod
+    def _run_state(w):
+        if w["status"] != "completed":
+            return "running", "Running"
+        if w["conclusion"] == "success":
+            return "passed", "Passed"
+        if w["conclusion"] in ("failure", "timed_out", "startup_failure"):
+            return "failed", "Failed"
+        return "other", (w["conclusion"] or "unknown").replace("_", " ").capitalize()
+
+    @classmethod
+    def _rebuilds(cls, runs, sha):
+        """GitHub's rebuilds of one change.  It rebuilds a change as it was sent ("alone"), and, when the
+        change belongs to a pull request, also as the project would be after merging ("merged").
+
+        Returns (state, text, the rebuild that decides, alone, merged), or None when there is none."""
+        mine = [w for w in runs if w["sha"] == sha]
+        alone = next((w for w in mine if w.get("event") != "pull_request"), None)
+        merged = next((w for w in mine if w.get("event") == "pull_request"), None)
+        both = [w for w in (alone, merged) if w]
+        if not both:
+            return None
+        states = [(cls._run_state(w), w) for w in both]
+        for want in ("running", "failed", "other"):
+            hit = [(s_, w) for s_, w in states if s_[0] == want]
+            if hit:
+                return hit[0][0][0], hit[0][0][1], hit[0][1], alone, merged
+        last = max(both, key=lambda w: iso_epoch(w.get("updated")) or 0)        # all passed: the one that ended last
+        return "passed", "Passed", last, alone, merged
+
     def view(self, st, remote_sha=None):
         """GitHub's side as it concerns the current branch."""
         with self.lock:
@@ -1463,26 +1626,15 @@ class GitHub:
         if remote_sha is None and branch:
             remote_sha = self.app.git.rev("refs/remotes/origin/" + branch)
         d["head"] = remote_sha[:7] if remote_sha else None      # this branch's newest change on GitHub
-        run_ = None
-        for w in d["runs"]:
-            if remote_sha and w["sha"] == remote_sha:
-                run_ = w
-                break
+        found = self._rebuilds(d["runs"], remote_sha) if remote_sha else None
         if not remote_sha:
             d["rebuild"] = {"state": "none", "text": "Branch not on GitHub"}        # known from Git itself
-        elif unseen and (run_ is None or run_["status"] != "completed"):
+        elif unseen and (found is None or found[0] == "running"):
             d["rebuild"] = {"state": "unknown", "text": unseen}
-        elif run_ is None:
+        elif found is None:
             d["rebuild"] = {"state": "none", "text": "None yet for this branch"}
         else:
-            if run_["status"] != "completed":
-                state, text = "running", "Running"
-            elif run_["conclusion"] == "success":
-                state, text = "passed", "Passed"
-            elif run_["conclusion"] in ("failure", "timed_out", "startup_failure"):
-                state, text = "failed", "Failed"
-            else:
-                state, text = "other", (run_["conclusion"] or "unknown").replace("_", " ").capitalize()
+            state, text, run_, alone, merged = found
             d["rebuild"] = {"state": state, "text": text, "url": run_["url"], "sha": run_["sha"][:7]}
             # For the page's clock: when it began, and once it has ended, how long it took.
             began, ended = iso_epoch(run_.get("started")), iso_epoch(run_.get("updated"))
@@ -1490,6 +1642,18 @@ class GitHub:
                 d["rebuild"]["started"] = began
             elif began is not None and ended is not None and ended >= began:
                 d["rebuild"]["seconds"] = ended - began
+            if merged is not None:
+                # A pull request: GitHub rebuilt the change as the project would be after merging, too.
+                d["rebuild"]["merged"] = self._run_state(merged)[0]
+                d["rebuild"]["alone"] = self._run_state(alone)[0] if alone is not None else None
+                d["rebuild"]["into"] = (d["pr"] or {}).get("base") or st.get("default") or "main"
+        # For the list of work that waits: how GitHub's rebuild of each change it knows ended.
+        builds = {}
+        for sha in {w["sha"] for w in d["runs"] if w.get("sha")}:
+            r_ = self._rebuilds(d["runs"], sha)
+            if r_ and not (unseen and r_[0] == "running"):      # what ran when last seen may have ended since
+                builds[sha] = r_[0]
+        d["builds"] = builds
         del d["runs"]
         return d
 
@@ -1521,6 +1685,7 @@ class App:
         self._gh_wanted = threading.Event()
         self._gh_fast_until = 0
         self._files_cache = (0, None)
+        self._waiting = (None, [])
         self.build_proc = None
 
     # ---- project facts -------------------------------------------------
@@ -1693,6 +1858,8 @@ class App:
             return self.act("Switch branch", lambda rec: g.switch(rec, body.get("branch") or ""))
         if name == "newbranch":
             return self.act("Start a new branch", lambda rec: g.new_branch(rec, body.get("branch") or ""))
+        if name == "bringmain":
+            return self.act("Bring %s into this branch" % g.default_branch(), g.bring_default)
         if name == "build":
             return self.act("Check whole project", self.build)
         if name == "mathlib":
@@ -1958,8 +2125,15 @@ class App:
         remote_sha = None
         if st["ok"]:
             b = self.git.branches()
-            remote_sha = b.pop("remote_sha").get(st["branch"]) or ""
+            shas = b.pop("remote_sha")
+            remote_sha = shas.get(st["branch"]) or ""
             g["branches"] = b
+            # The work that waits on GitHub changes only when a branch there does.
+            sig = (st.get("default"), tuple(sorted(shas.items())))
+            if sig != self._waiting[0]:
+                self._waiting = (sig, self.git.waiting(st.get("default") or "main"))
+            g["waiting"] = self._waiting[1]
+            g["default_ahead"] = self.git.default_ahead(st)
             g["on_github"] = bool(st["branch"]) and st["branch"] in g["branches"]["remote"]
             g["incoming"] = self.git.commits("HEAD.." + st["upstream"]) if st["upstream"] and st["behind"] and not st["gone"] else []
             if st["upstream"] and st["ahead"] and not st["gone"]:
@@ -2008,6 +2182,14 @@ class App:
         lines += ["", "Branch %s; follows %s; ahead %s, behind %s; situation: %s %s"
                   % (st["branch"], st["upstream"], st["ahead"], st["behind"], st["situation"]["code"], st["situation"]["text"])]
         lines.append("Changed files: " + (", ".join("%s (%s)" % (f["path"], f["kind"]) for f in st["files"]) or "none"))
+        if st["ok"]:
+            da = self.git.default_ahead(st)
+            if da:
+                lines.append("Compared with %s on GitHub: %s has %d change(s) that this branch lacks; this branch has %d that %s lacks"
+                             % (da["name"], da["name"], da["count"], da["own"], da["name"]))
+            wt = self.git.waiting(st.get("default") or "main")
+            lines.append("Branches on GitHub not yet in %s: %s" % (st.get("default"), ", ".join(
+                "%s (%d change(s), last by %s)" % (w["name"], w["ahead"], w["author"]) for w in wt) or "none"))
         r = self.git.git("status", "--short", "--branch", background=True)
         lines += ["git status --short --branch:", r["out"].rstrip() or r["err"].rstrip()]
         lf = self.git.last_fetch

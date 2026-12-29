@@ -65,7 +65,11 @@
 
   <aside id="right">
     <section id="goalBox">
-      <h2 id="goalTitle">Lean at this line</h2>
+      <div class="headrow">
+        <h2 id="goalTitle">Lean at this line</h2>
+        <span class="spacer"></span>
+        <button type="button" id="copyLineBtn" title="Copies this line with the lines around it, what Lean knows before and after it,&#10;and Lean's messages about it, for pasting into a chat with Claude">Copy this line for Claude</button>
+      </div>
       <div id="goals"></div>
     </section>
     <section id="msgBox">

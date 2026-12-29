@@ -32,7 +32,8 @@
     const s = Math.max(0, Math.round((now || Date.now() / 1000) - t));
     if (s < 50) return "just now";
     if (s < 3000) return Math.max(1, Math.round(s / 60)) + " min ago";
-    return Math.round(s / 3600) + " h ago";
+    if (s < 129600) return Math.round(s / 3600) + " h ago";
+    return Math.round(s / 86400) + " days ago";
   }
   function clock(t) {
     const d = new Date(t * 1000);
@@ -72,7 +73,7 @@
     // Waits and their ends (see "waits and their ends" below).
     rebuildWait: null, rebuildHead: null, leanWait: null, fetching: false, fetchSeen: undefined, marks: {}, busyName: null,
     titleNote: "", seenFor: 0, notify: false, sampleDue: false, loads: 0, chipsSig: null, bannerSig: null,
-    sound: false, lastSound: null,
+    sound: false, lastSound: null, githubSig: null,
     long: 5,          // seconds; a wait shorter than this ends without pulse, mark or notification
   };
 
@@ -366,6 +367,19 @@
     if (w && !w.running && now - w.since > 300) { S.rebuildWait = null; if (S.st) renderTop(); }
   }
 
+  // GitHub rebuilds a change as it was sent ("alone") and, when the change belongs to a pull
+  // request, also as the project would be after merging.  The words that say which of the two
+  // a result is about: short for the box at the top, long for the band.
+  function rebuildForm(rb, long) {
+    if (!rb || !rb.merged) return "";
+    const merged = (long ? "as it would be after merging into " : "merged into ") + (rb.into || "main");
+    const a = rb.alone, m = rb.merged;
+    if (rb.state === "failed" && a === "passed" && m === "failed") return long ? " " + merged + "; alone it passed" : ": " + merged + " it fails; alone it passed";
+    if (rb.state === "failed" && a === "failed" && m === "passed") return long ? " alone; " + merged + " it passed" : ": alone it fails; " + merged + " it passed";
+    if (!a) return (long ? " " : ", ") + merged;
+    return ", alone and " + merged;
+  }
+
   // GitHub's rebuild of this branch's newest change: from sending, or from "Running", to its result.
   function watchRebuild(st) {
     const gh = st.github;
@@ -387,7 +401,7 @@
       const how = ok ? "passed" : rb.state === "failed" ? "failed" : "ended (" + String(rb.text).toLowerCase() + ")";
       waitEnded({ box: "rebuild", ok, took: known ? rb.seconds : undefined, stays: true,
                   short: "Rebuild " + (ok ? "passed" : rb.state === "failed" ? "failed" : "ended"),
-                  text: "GitHub's rebuild of change " + rb.sha + " " + how + "." + (known ? " It took GitHub " + span(rb.seconds) + "." : "")
+                  text: "GitHub's rebuild of change " + rb.sha + " " + how + rebuildForm(rb, true) + "." + (known ? " It took GitHub " + span(rb.seconds) + "." : "")
                         + (ok ? "" : " Click \"" + rb.text + "\" in the box GitHub's rebuild to read GitHub's own account.") });
     }
   }
@@ -598,7 +612,7 @@
     const missed = gh.unseen === "Could not look";      // the reason is given in the left column
     tone = { passed: "ok", failed: "bad", running: "accent", unknown: missed ? "warn" : "" }[rb.state] || "";
     const rw = S.rebuildWait;
-    let rsub = rb.sha ? "of change " + rb.sha : (missed && rb.state === "unknown" ? "Reason at the left, On GitHub" : "");
+    let rsub = rb.sha ? "of change " + rb.sha + rebuildForm(rb, false) : (missed && rb.state === "unknown" ? "Reason at the left, On GitHub" : "");
     let rwaiting = false;
     if (rb.state === "running") {
       rwaiting = true;
@@ -771,27 +785,74 @@
               el("div", { class: "who", text: c.author + ", " + c.when + " (" + c.sha + ")" }));
   }
 
+  // One branch of the work that waits on GitHub: who changed it last, how GitHub's rebuild of it
+  // ended, and its pull request.
+  function waitingRow(w, g, gh, now) {
+    const here = w.name === g.branch;
+    const pr = (gh.prs || []).find(p => p.head === w.name);
+    const b = (gh.builds || {})[w.sha];
+    const name = el("div", { class: "name" });
+    if (here) {
+      name.appendChild(document.createTextNode(w.name));
+      name.appendChild(el("span", { class: "here", text: "you are on it" }));
+    } else {
+      name.appendChild(el("a", { href: "#", text: w.name, title: "Open this branch in the panel", onclick: e => { e.preventDefault(); switchTo(w.name); } }));
+    }
+    const last = el("div", { class: "sub" });
+    if (b === "passed" || b === "failed" || b === "running") last.appendChild(el("span", { class: b === "failed" ? "bad" : "", text: "rebuild " + b }));
+    if (gh.unseen !== "Not shown") {
+      if (last.firstChild) last.appendChild(document.createTextNode(" · "));
+      if (pr) last.appendChild(extLink("pull request #" + pr.number, pr.url));
+      else last.appendChild(document.createTextNode(gh.unseen ? "pull request not seen" : "no pull request yet"));
+    }
+    return el("div", { class: "waiting" + (here ? " current" : ""), "data-branch": w.name }, name,
+      el("div", { class: "sub", text: plural(w.ahead, "change") + " · last by " + w.author + (w.time ? ", " + ago(w.time, now) : "") }), last);
+  }
+
   function renderGithub() {
     const st = S.st;
     if (!st) return;
     const g = st.git, gh = st.github || {};
-    const box = clear($("github"));
+    const box = el("div");
     if (gh.repo) box.appendChild(el("div", { class: "line" }, extLink(gh.repo, gh.url)));
     if (gh.error) box.appendChild(el("div", { class: "line small muted", text: gh.error }));
     if (gh.pr) box.appendChild(el("div", { class: "line" }, "Pull request: ", extLink("#" + gh.pr.number + " " + gh.pr.title, gh.pr.url)));
     else if (gh.compare_url && g.on_github && !g.on_default) {
       box.appendChild(el("div", { class: "line" }, gh.unseen ? "Whether this branch has a pull request was not seen. " : "No pull request for this branch yet. ", extLink("Open one on GitHub", gh.compare_url)));
     }
-    for (const p of (gh.prs || [])) {
-      if (gh.pr && p.number === gh.pr.number) continue;
-      box.appendChild(el("div", { class: "line small" }, "Other pull request: ", extLink("#" + p.number + " " + p.title, p.url), " (branch " + p.head + ")"));
+    // The default branch has moved on since this branch left it.
+    const da = g.default_ahead;
+    if (da && da.count > 0 && g.situation.code === "ok") {
+      box.appendChild(el("div", { class: "line", id: "defaultAhead" }, da.name + " has " + plural(da.count, "change") + " that this branch lacks. ",
+        el("a", { href: "#", id: "bringMain", text: "Bring " + (da.count === 1 ? "it" : "them") + " into this branch", onclick: e => { e.preventDefault(); bringMainFlow(); } })));
     }
     if (g.incoming && g.incoming.length) {
       box.appendChild(el("div", { class: "line", text: "New on GitHub for this branch (press Get latest):" }));
       g.incoming.forEach(c => box.appendChild(commitRow(c)));
     }
-    const others = (g.branches && g.branches.remote_only) || [];
-    if (others.length) box.appendChild(el("div", { class: "line small", text: "Branches on GitHub that are not on your Mac: " + others.map(b => b.name).join(", ") + ". Use the Branch button to open one." }));
+    // The work that waits: branches on GitHub with changes that the default branch does not hold yet.
+    const waiting = g.waiting || [], lf = g.last_fetch || {}, def = g.default || "main";
+    const named = new Set(waiting.map(w => w.name));
+    if (waiting.length) {
+      box.appendChild(el("div", { class: "line", id: "waitingHead", text: "Waiting on GitHub (not in " + def + " yet):" }));
+      waiting.forEach(w => box.appendChild(waitingRow(w, g, gh, st.now)));
+    } else if (lf.time && lf.ok) {
+      box.appendChild(el("div", { class: "line small muted", id: "waitingHead", text: "Nothing waits on GitHub: " + def + " holds every branch that is there." }));
+    }
+    for (const p of (gh.prs || [])) {
+      if (named.has(p.head) || (gh.pr && p.number === gh.pr.number)) continue;
+      box.appendChild(el("div", { class: "line small" }, "Pull request ", extLink("#" + p.number + " " + p.title, p.url), " (branch " + p.head + ")"));
+    }
+    const done = ((g.branches && g.branches.remote) || []).filter(n => n !== def && !named.has(n)).length;
+    if (done && waiting.length) box.appendChild(el("div", { class: "line small muted", text: done === 1 ? "1 other branch on GitHub is already in " + def + "." : done + " other branches on GitHub are already in " + def + "." }));
+    // Put on the page only when something in it has changed, so that a click on a link in it is
+    // never lost to a redraw.
+    const sig = box.innerHTML;
+    if (sig !== S.githubSig) {
+      S.githubSig = sig;
+      const real = clear($("github"));
+      while (box.firstChild) real.appendChild(box.firstChild);
+    }
     const rec = clear($("recent"));
     if (g.unsent && g.unsent.length) rec.appendChild(el("div", { class: "line small", text: "The first " + g.unsent.length + " below " + (g.unsent.length === 1 ? "is" : "are") + " on your Mac only." }));
     (g.recent || []).forEach(c => rec.appendChild(commitRow(c)));
@@ -1153,9 +1214,9 @@
   // ------------------------------------------------------------ actions
 
   // Which button shows the moving stripe while an action runs, and what the action is called.
-  const BUTTON_OF = { get: "get", replay: "get", build: "build", record: "record", send: "send", undo: "undo", switch: "branch", newbranch: "branch" };
+  const BUTTON_OF = { get: "get", replay: "get", build: "build", record: "record", send: "send", undo: "undo", switch: "branch", newbranch: "branch", bringmain: "branch" };
   const NAME_OF = { get: "Get latest", replay: "Get latest", build: "Check whole project", record: "Record my change", send: "Send to GitHub",
-                    undo: "Undo my edits", switch: "Switch branch", newbranch: "New branch" };
+                    undo: "Undo my edits", switch: "Switch branch", newbranch: "New branch", bringmain: "Bring main into this branch" };
 
   async function doAction(name, extra) {
     if (S.busy) return null;
@@ -1183,7 +1244,7 @@
       notice(!!res.ok, res.summary || "", !!res.stays || (long && staysAfter(took)));
       await applyState(res.state);
       // Files may have changed under Lean's feet: let it look at the open file afresh.
-      if (["get", "switch", "undo", "replay"].indexOf(name) >= 0 && S.file && S.file.lean) { S.leanSent = null; scheduleLean(50); }
+      if (["get", "switch", "undo", "replay", "bringmain"].indexOf(name) >= 0 && S.file && S.file.lean) { S.leanSent = null; scheduleLean(50); }
       // After sending, GitHub rebuilds the branch.  That wait begins now, before GitHub lists it.
       const gh = S.st && S.st.github;
       if (res.pushed && gh && !gh.unseen && gh.head && !S.rebuildWait && (gh.rebuild || {}).state === "none") {
@@ -1213,6 +1274,31 @@
     const pick = await openDialog("Both sides changed", content, [
       { label: "Cancel", value: null }, { label: "Put my changes after GitHub's", value: "go", primary: true }]);
     if (pick === "go") await doAction("replay");
+  }
+
+  // The default branch has changes that the branch you are on lacks: bring them in (git merge).
+  async function bringMainFlow() {
+    if (S.busy || !S.st) return;
+    const d0 = S.st.git.default || "main";
+    if (!(await settleUnsaved("bring " + d0 + " into this branch", true))) return;
+    await refresh();
+    const g = S.st.git, da = g.default_ahead, d = g.default || "main";
+    if (g.situation.code !== "ok") return notice(false, g.situation.text);
+    if (!da || !da.count) return notice(true, "Nothing to bring: this branch already holds everything that " + d + " holds on GitHub.");
+    const edited = g.files.filter(f => f.kind !== "new").map(f => f.path);
+    if (edited.length) return notice(false, "Not done: you have changes that are not recorded yet (" + edited.join(", ") + "). Record or undo them first, then bring " + d + " in.");
+    const content = el("div");
+    content.appendChild(el("p", { text: d + " has " + plural(da.count, "change") + " that this branch (" + g.branch + ") lacks" + (da.count > da.commits.length ? ". The newest:" : ":") }));
+    const list = el("div", { class: "commits" });
+    da.commits.forEach(c => list.appendChild(commitRow(c)));
+    content.appendChild(list);
+    content.appendChild(el("p", { text: da.own > 0
+      ? "The panel will combine them with your branch on your Mac (Git calls this a merge) and record the result as one more change of your branch."
+      : "Your branch has no changes of its own, so it will simply move up to where " + d + " stands." }));
+    content.appendChild(el("p", { text: "Nothing goes to GitHub until you press Send to GitHub. If " + d + " and your branch changed the same lines, Git cannot combine them by itself; the panel then withdraws the attempt and leaves everything as it is now." }));
+    const pick = await openDialog("Bring " + d + " into this branch", content, [
+      { label: "Cancel", value: null }, { label: "Bring " + (da.count === 1 ? "it" : "them") + " in", value: "go", primary: true }]);
+    if (pick === "go") await doAction("bringmain");
   }
 
   function fileChecks(files, checked) {
@@ -1312,6 +1398,11 @@
       m.appendChild(el("div", { class: "head", text: "On GitHub only (opening one copies it to your Mac)" }));
       g.branches.remote_only.forEach(b => add(b.name, b.subject + " · " + b.when, () => switchTo(b.name), false));
     }
+    const da = g.default_ahead;
+    if (da && da.count > 0 && g.situation.code === "ok") {
+      m.appendChild(el("div", { class: "head", text: "This branch" }));
+      add("Bring " + da.name + " into this branch …", da.name + " has " + plural(da.count, "change") + " that this branch lacks.", bringMainFlow, false);
+    }
     m.appendChild(el("div", { class: "head", text: "New" }));
     add("Start a new branch …", "For changes of your own. Your edited files come along.", newBranchFlow, false);
     const r = $("branchBtn").getBoundingClientRect();
@@ -1335,25 +1426,95 @@
     content.appendChild(input);
     const pick = await openDialog("Start a new branch", content, [
       { label: "Cancel", value: null },
-      { label: "Start the branch", primary: true, check: () => input.value.trim() ? input.value.trim() : "Give a name." },
+      // The answer is an object, not the bare name: a text coming back from a check is shown as what is wrong.
+      { label: "Start the branch", primary: true, check: () => input.value.trim() ? { name: input.value.trim() } : "Give a name." },
     ]);
-    if (pick) await doAction("newbranch", { branch: pick });
+    if (pick) await doAction("newbranch", { branch: pick.name });
   }
 
   async function copyReport() {
     let text;
     try { text = (await api("/api/report")).report; } catch (e) { return notice(false, "Could not make the report: " + e.message); }
     if (S.file) text += "\nOpen in the editor: " + S.file.path + (S.dirty ? " (unsaved edits)" : "") + "; Lean's messages: " + (((S.lastLean || {}).messages) || []).length + "\n";
+    await copyText(text, "Report copied. Paste it into your chat with Claude (Command-V).", "Report for Claude");
+  }
+
+  // Put a text on the clipboard.  Where the browser refuses, show it, to be copied by hand.
+  async function copyText(text, done, title) {
     try {
       await navigator.clipboard.writeText(text);
-      toast("Report copied. Paste it into your chat with Claude (Command-V).");
+      toast(done);
     } catch (e) {
       const ta = el("textarea", { readonly: true });
       ta.value = text;
-      const p = openDialog("Report for Claude", el("div", null, el("p", { text: "Press Command-C to copy the selected text, then paste it into your chat with Claude." }), ta), [{ label: "Close", value: null, primary: true }]);
+      const p = openDialog(title, el("div", null, el("p", { text: "Press Command-C to copy the selected text, then paste it into your chat with Claude." }), ta), [{ label: "Close", value: null, primary: true }]);
       ta.focus(); ta.select();
       await p;
     }
+  }
+
+  // The line the cursor is on, as a text for a chat with Claude: where it stands, the lines around
+  // it, what Lean knows before and after it, and Lean's messages about those lines.
+  function lineForClaude() {
+    const f = S.file, st = S.st;
+    if (!f || !st) return null;
+    const g = st.git, n = S.editor.cursor().line, lines = S.editor.getText().split("\n");
+    const L = S.lastLean, fresh = !!(L && L.version === S.version);
+    const decl = ((fresh && L.results) || []).find(r => r.start !== undefined && r.start <= n && n <= r.end);
+    let a, b;
+    if (decl && decl.end - decl.start < 60) { a = decl.start; b = Math.min(decl.end, lines.length - 1); }
+    else { a = Math.max(0, n - 12); b = Math.min(lines.length - 1, n + 6); }
+    const out = [];
+    out.push("From the Lean panel " + String((st.panel || {}).version || "").split(" ")[0] + ": project " + st.project.name + ", branch " + (g.branch || "none") + ".");
+    out.push("File " + f.path + ", line " + (n + 1) + (decl ? ", in the " + decl.kind + " " + decl.name : "") + ".");
+    // Can Claude read this very text on GitHub, or only here?
+    const notes = [];
+    if (S.dirty) notes.push("The file has edits that are not saved.");
+    else if (g.files.some(x => x.path === f.path)) notes.push("The file has edits that are saved on this computer and not recorded.");
+    if (g.branch && !g.on_github) notes.push("This branch is not on GitHub yet.");
+    else if ((g.unsent || []).length) notes.push("This branch has " + plural(g.unsent.length, "recorded change") + " that GitHub does not have yet.");
+    if (g.behind > 0) notes.push("GitHub has " + plural(g.behind, "change") + " of this branch that this computer lacks.");
+    out.push(notes.length ? notes.join(" ") : "The file is as it stands on GitHub in this branch.");
+    out.push("");
+    const width = String(b + 1).length;
+    for (let i = a; i <= b; i++) out.push((i === n ? "> " : "  ") + String(i + 1).padStart(width) + " | " + lines[i]);
+    out.push("");
+    if (!f.lean) {
+      out.push("This is not a Lean file.");
+    } else {
+      const gl = fresh && L.goals;
+      if (gl && gl.line === n) {
+        if (!gl.blocks.length) out.push("Lean shows nothing at line " + (n + 1) + ": it is not inside a proof.", "");
+        gl.blocks.forEach(bk => {
+          out.push(bk.title + (bk.kind === "tactic" && bk.goals.length > 1 ? " (" + bk.goals.length + " goals)" : "") + ":");
+          if (bk.kind === "note") out.push("    " + bk.text);
+          else if (bk.kind === "tactic" && !bk.goals.length) out.push("    No goals left: this part is finished.");
+          else bk.goals.forEach((t, i) => { if (i) out.push(""); t.split("\n").forEach(l => out.push("    " + l)); });
+          out.push("");
+        });
+      } else {
+        out.push("Lean has not answered for this line yet.", "");
+      }
+      const ms = (fresh && L.messages) || [];
+      const here = ms.filter(m => m.line >= a && m.line <= b);
+      if (here.length) {
+        out.push("Lean's messages about these lines:");
+        here.forEach(m => { out.push("  " + (SEV[m.severity] || "Note") + " at line " + (m.line + 1) + ":"); String(m.text).split("\n").forEach(l => out.push("    " + l)); });
+      } else if (fresh && L.done) {
+        out.push("Lean has no message about these lines.");
+      }
+      if (fresh && L.done) out.push("The whole file: " + $("resultsSummary").textContent);
+      else out.push("Lean was still checking the file when this was copied.");
+    }
+    out.push("", "My question: ");
+    return out.join("\n");
+  }
+
+  async function copyLine() {
+    const text = lineForClaude();
+    if (!text) return notice(false, "No file is open.");
+    const what = "line " + (S.editor.cursor().line + 1) + (S.file.lean ? ", with what Lean says about it" : " of " + S.file.path);
+    await copyText(text, "Copied: " + what + ". Paste it into your chat with Claude (Command-V) and add your question.", "This line, for Claude");
   }
 
   async function quit() {
@@ -1460,6 +1621,7 @@
     $("branchBtn").addEventListener("click", branchMenu);
     $("saveBtn").addEventListener("click", save);
     $("reportBtn").addEventListener("click", copyReport);
+    $("copyLineBtn").addEventListener("click", copyLine);
     $("quitBtn").addEventListener("click", quit);
     $("activityBtn").addEventListener("click", () => { S.showActivity = !S.showActivity; renderActivity(); });
     $("notifyBtn").addEventListener("click", toggleNotify);
@@ -1486,6 +1648,6 @@
     poll();
   }
 
-  window.LeanPanel = { state: S, scheduleNotes, playSound };          // for tests and for looking around in the browser's console
+  window.LeanPanel = { state: S, scheduleNotes, playSound, lineForClaude };          // for tests and for looking around in the browser's console
   start();
 })();

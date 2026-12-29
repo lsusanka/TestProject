@@ -10,6 +10,7 @@ Start it with:   python3 panel/panel.py        (from the project folder)
 """
 import calendar
 import collections
+import email.utils
 import hashlib
 import hmac
 import json
@@ -29,7 +30,7 @@ import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.9 (28 December 2026)"
+VERSION = "0.9.1 (29 December 2026)"
 PROGRAM = os.path.abspath(__file__)
 HERE = os.path.dirname(PROGRAM)
 PAGE_DIR = os.path.join(HERE, "page")
@@ -418,6 +419,14 @@ class Git:
         names = {b["name"] for b in local}
         return {"local": local, "remote_only": [b for b in remote if b["name"] not in names],
                 "remote": [b["name"] for b in remote], "remote_sha": remote_sha}
+
+    def commit_time(self, sha):
+        """When a change was recorded (for one merged on GitHub's page: when it was merged).  None if unknown."""
+        r = self.git("log", "-1", "--format=%ct", sha, background=True)
+        try:
+            return int(r["out"].strip())
+        except ValueError:
+            return None
 
     def commits(self, rng, n=30):
         r = self.git("log", "-n", str(n), "--format=%h%x00%an%x00%ar%x00%s", rng, background=True)
@@ -1484,21 +1493,150 @@ class Lean:
 # GitHub: read-only, public information, fetched with curl
 # --------------------------------------------------------------------------
 
+# GitHub answers only so many requests for its public information: 60 an hour from one internet
+# address when nobody is signed in, and everyone at that address shares them.  An answer of "nothing
+# has changed" counts as well.  So the panel reads seldom, keeps GitHub's own count of what is left,
+# and when GitHub names a time before which it will not answer, the panel stays away until then.
+GH_IDLE = 600                # of the panel's own accord, while its page is shown: every ten minutes
+GH_BACK = 60                 # when the person comes back to the page, unless it looked this recently ...
+GH_BACK_LOW = 300            # ... or this recently, once fewer than GH_COMFORT readings are left
+GH_COMFORT = 30
+GH_RESERVE = 15              # the hour's last readings are kept for Get latest and Send
+GH_AGAIN = 20                # Get latest right after a look needs no second one; nor does a return from GitHub's pages
+GH_RETRY = (60, 120, 300, 600)      # after a look that did not reach GitHub, or a refusal that names no time
+GH_WATCH_FOR = 900           # GitHub's rebuild of a change is followed for a quarter of an hour at most
+GH_WATCH_BLIND = (10, 25, 45, 75, 120, 180, 240)
+GH_WATCH_LATE = (12, 25, 45, 75, 120)
+GH_WATCH_STEP = 120          # and never more seldom than this, so that its end shows at most two minutes late
+
+
+def watch_times(expected=None):
+    """When to ask GitHub about its rebuild of a change, in seconds after the change was sent.
+
+    Without an expectation: often at first, then every two minutes.  When an earlier rebuild shows how
+    long one takes: once at the start, every two minutes until that long has passed, then closely."""
+    if not expected or expected <= 0:
+        times = list(GH_WATCH_BLIND)
+    else:
+        d = min(float(expected), GH_WATCH_FOR - 300.0)
+        times, t = [GH_WATCH_BLIND[0]], 60
+        while t < d - 15:
+            times.append(t)
+            t += GH_WATCH_STEP
+        times += [d + late for late in GH_WATCH_LATE]
+    t = times[-1] + GH_WATCH_STEP
+    while t < GH_WATCH_FOR:
+        times.append(t)
+        t += GH_WATCH_STEP
+    return sorted(set(times))
+
+
+def hhmm(t):
+    """A moment as the clock shows it, rounded up to the minute: what begins at 08:44:31 is promised for 08:45."""
+    return time.strftime("%H:%M", time.localtime(t + 59))
+
+
 class GitHub:
     def __init__(self, app):
         self.app = app
         self.api = os.environ.get("PANEL_GITHUB_API", "https://api.github.com").rstrip("/")
         self.cache = {}
         self.lock = threading.Lock()
-        self.data = {"repo": None, "url": None, "checked": None, "error": "Not checked yet.", "prs": [], "runs": []}
+        # "seen": when the pull requests and the rebuilds were last read together; "runs_seen": the rebuilds.
+        self.data = {"repo": None, "url": None, "checked": None, "error": "Not checked yet.", "prs": [], "runs": [],
+                     "seen": None, "runs_seen": None}
+        self.rate = {"limit": None, "left": None, "until": None}      # GitHub's own count, from its answers
+        self.wait_until = 0             # GitHub has said: not before this time
+        self.wait_kind = None           # "hour": the hour's readings are used up; "asked": GitHub asked for a pause
+        self.wait_due = False           # a look is owed once that time has come
+        self.refusals = 0               # refusals in a row that named no time
+        self.misses = 0                 # looks in a row that did not reach GitHub
+        self.asks = 0                   # how often this panel has asked GitHub since it started
+        self.asked = collections.deque(maxlen=600)       # when this panel asked GitHub, for the report
 
     def repo(self):
         url = self.app.git.remote_url()
         m = re.search(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url)
         return (m.group(1), m.group(2)) if m else None
 
-    def _get(self, path):
+    # ---- GitHub's limit --------------------------------------------------
+
+    def left(self, now=None):
+        """GitHub's count as it stands: (readings left, of how many, until when).  None when it is not
+        known, or when the hour it belonged to is over."""
+        now = time.time() if now is None else now
+        r = self.rate
+        if r["left"] is None or not r["until"] or now >= r["until"]:
+            return None
+        return r["left"], r["limit"], r["until"]
+
+    def sparing(self, now=None):
+        """Few readings are left: the panel then looks only when the person asks for it."""
+        c = self.left(now)
+        return bool(c) and c[0] < GH_RESERVE
+
+    def comfortable(self, now=None):
+        c = self.left(now)
+        return not c or c[0] >= GH_COMFORT
+
+    def _note_rate(self, headers, now):
+        """Keep GitHub's count from one of its answers.  True when the answer carried it."""
+        try:
+            limit, left, reset = (int(headers[k]) for k in ("x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset"))
+        except (KeyError, ValueError):
+            return False
+        theirs = now
+        try:
+            theirs = email.utils.parsedate_to_datetime(headers["date"]).timestamp()      # the time by GitHub's clock
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+        # GitHub gives the end of the hour by its own clock; this Mac's clock may differ.
+        self.rate = {"limit": limit, "left": left, "until": now + min(3700.0, max(0.0, reset - theirs))}
+        return True
+
+    def _wait(self, until, kind):
+        self.wait_until = until + 2
+        self.wait_kind = kind
+        self.wait_due = True
+
+    def _refused(self, code, headers, raw, counted, now):
+        """GitHub refused to answer.  If it did so because of its limit, note until when the panel must
+        stay away and return True."""
+        after = headers.get("retry-after", "")
+        if after.isdigit():
+            self._wait(now + min(3700, int(after)), "asked")
+            return True
+        try:
+            said = str(json.loads(raw.decode("utf-8")).get("message", "")).lower()
+        except (ValueError, AttributeError):
+            said = ""
+        used_up = headers.get("x-ratelimit-remaining") == "0"
+        if used_up and counted:
+            self._wait(self.rate["until"], "hour")
+            return True
+        if used_up or code == "429" or "rate limit" in said:
+            # No time was named: at least a minute, and longer each time it happens again.
+            self.refusals += 1
+            self._wait(now + GH_RETRY[min(self.refusals, len(GH_RETRY)) - 1], "asked")
+            return True
+        return False
+
+    def wait_text(self):
+        at = hhmm(self.wait_until)
+        if self.wait_kind == "hour":
+            n = self.rate.get("limit")
+            return ("GitHub limits how often its public information may be read: %s from one internet address, "
+                    "counting everyone at that address. This hour's readings are used up. GitHub answers again at %s, "
+                    "and the panel will look then. Get latest and Send are not affected."
+                    % ("%d times an hour" % n if n else "only so many times an hour", at))
+        return ("GitHub limits how often its public information may be read, and has asked the panel to wait. "
+                "The panel will look again at %s. Get latest and Send are not affected." % at)
+
+    # ---- reading ---------------------------------------------------------
+
+    def _get(self, path, now=None):
         url = self.api + path
+        began = time.time()
         etag, cached = self.cache.get(url, (None, None))
         with tempfile.TemporaryDirectory(prefix="lean-panel-") as tmp:
             hdr, body = os.path.join(tmp, "h"), os.path.join(tmp, "b")
@@ -1509,6 +1647,7 @@ class GitHub:
                 argv += ["-H", "If-None-Match: " + etag]
             r = run(argv + [url], self.app.root, env=child_env(), timeout=30)
             if r["code"] != 0:
+                self.misses += 1
                 hint = ""
                 if self.app.git.last_fetch.get("ok"):
                     hint = (" Git did reach GitHub, so the internet connection works. If a firewall runs on this Mac, "
@@ -1527,15 +1666,22 @@ class GitHub:
                     raw = f.read()
             except OSError:
                 raw = b""
+        now = (began if now is None else now) + (time.time() - began)       # the moment of GitHub's answer
+        self.misses = 0
+        self.asks += 1
+        self.asked.append(now)
+        counted = self._note_rate(headers, now)
         if code == "304" and cached is not None:
+            self.refusals = 0
             return cached
         if code == "200":
+            self.refusals = 0
             data = json.loads(raw.decode("utf-8"))
             if headers.get("etag"):
                 self.cache[url] = (headers["etag"], data)
             return data
-        if code in ("403", "429") and headers.get("x-ratelimit-remaining") == "0":
-            raise RuntimeError("GitHub limits how often its public information may be read. Try again in a while.")
+        if code in ("403", "429") and self._refused(code, headers, raw, counted, now):
+            raise RuntimeError(self.wait_text())
         if code == "404":
             raise RuntimeError("GitHub does not show this repository without a sign-in (it may be private). "
                                "Pull requests and rebuild results cannot be shown.")
@@ -1545,34 +1691,69 @@ class GitHub:
     def _link(url):
         return url if isinstance(url, str) and url.startswith("https://github.com/") else None
 
-    def refresh(self):
+    def refresh(self, runs_only=False, now=None):
+        """Read GitHub's public information: the open pull requests and the newest rebuilds (two readings),
+        or, with runs_only, the rebuilds alone (one reading).  What cannot be read stays as it was last seen."""
         rp = self.repo()
         with self.lock:
+            now = time.time() if now is None else now
             if not rp:
-                self.data = {"repo": None, "url": None, "checked": time.time(), "prs": [], "runs": [],
+                self.data = {"repo": None, "url": None, "checked": now, "prs": [], "runs": [], "seen": None, "runs_seen": None,
                              "error": "The project's address is not on github.com, so GitHub's side is not shown."}
                 return self.data
             full = "%s/%s" % rp
-            d = {"repo": full, "url": "https://github.com/" + full, "checked": time.time(), "error": None,
-                 "prs": [], "runs": []}
+            old = self.data if self.data.get("repo") in (None, full) else {}
+            d = {"repo": full, "url": "https://github.com/" + full, "checked": now, "error": None,
+                 "prs": old.get("prs", []), "runs": old.get("runs", []),
+                 "seen": old.get("seen"), "runs_seen": old.get("runs_seen")}
             try:
-                for p in self._get("/repos/%s/pulls?state=open&per_page=30" % full) or []:
-                    d["prs"].append({"number": p.get("number"), "title": p.get("title"), "url": self._link(p.get("html_url")),
-                                     "head": (p.get("head") or {}).get("ref"), "base": (p.get("base") or {}).get("ref"),
-                                     "author": (p.get("user") or {}).get("login"), "draft": bool(p.get("draft"))})
-                runs = (self._get("/repos/%s/actions/runs?per_page=25" % full) or {}).get("workflow_runs") or []
-                for w in runs:
-                    d["runs"].append({"branch": w.get("head_branch"), "sha": w.get("head_sha"),
-                                      "status": w.get("status"), "conclusion": w.get("conclusion"),
-                                      "url": self._link(w.get("html_url")), "created": w.get("created_at"),
-                                      "started": w.get("run_started_at") or w.get("created_at"),
-                                      "updated": w.get("updated_at"),
-                                      "name": w.get("name"), "event": w.get("event")})
+                # A request that GitHub is known to refuse is not sent.
+                c = self.left(now)
+                if now >= self.wait_until and c and c[0] < (1 if runs_only else 2):
+                    self._wait(c[2], "hour")
+                if now < self.wait_until:
+                    raise RuntimeError(self.wait_text())
+                real = time.time()
+                at = lambda: now + (time.time() - real)             # the present moment, by the caller's clock
+                prs = None
+                if not runs_only:
+                    prs = [{"number": p.get("number"), "title": p.get("title"), "url": self._link(p.get("html_url")),
+                            "head": (p.get("head") or {}).get("ref"), "base": (p.get("base") or {}).get("ref"),
+                            "author": (p.get("user") or {}).get("login"), "draft": bool(p.get("draft"))}
+                           for p in self._get("/repos/%s/pulls?state=open&per_page=30" % full, at()) or []]
+                runs = [{"branch": w.get("head_branch"), "sha": w.get("head_sha"),
+                         "status": w.get("status"), "conclusion": w.get("conclusion"),
+                         "url": self._link(w.get("html_url")), "created": w.get("created_at"),
+                         "started": w.get("run_started_at") or w.get("created_at"),
+                         "updated": w.get("updated_at"),
+                         "name": w.get("name"), "event": w.get("event")}
+                        for w in (self._get("/repos/%s/actions/runs?per_page=25" % full, at()) or {}).get("workflow_runs") or []]
+                if prs is not None:
+                    d["prs"], d["seen"] = prs, now
+                d["runs"], d["runs_seen"] = runs, now
             except (RuntimeError, ValueError) as e:
                 d["error"] = str(e)
-                d["prs"], d["runs"] = self.data.get("prs", []), self.data.get("runs", [])
             self.data = d
             return d
+
+    @staticmethod
+    def expected_seconds(runs, branch):
+        """How long GitHub took over a rebuild the last time one passed: on this branch if it has been
+        rebuilt before, else on any.  A pull request is rebuilt twice at once; the longer one counts."""
+        def took(w):
+            if w.get("status") != "completed" or w.get("conclusion") != "success":
+                return None
+            a, b = iso_epoch(w.get("started")), iso_epoch(w.get("updated"))
+            return (b - a) if (a is not None and b is not None and b >= a) else None
+        for pool in ([w for w in runs if w.get("branch") == branch], runs):
+            last = {}
+            for w in pool:                                   # newest first
+                kind = "merged" if w.get("event") == "pull_request" else "alone"
+                if kind not in last and took(w) is not None:
+                    last[kind] = took(w)
+            if last:
+                return max(last.values())
+        return None
 
     @staticmethod
     def _run_state(w):
@@ -1618,6 +1799,15 @@ class GitHub:
         else:
             unseen = None
         d["unseen"] = unseen
+        # GitHub's count of the readings left to this internet address, and a word when they run low.
+        now = time.time()
+        c = self.left(now)
+        d["count"] = {"left": c[0], "of": c[1], "until": c[2]} if c else None
+        d["note"] = None
+        if c and c[0] < GH_RESERVE and now >= self.wait_until and not d.get("error"):
+            d["note"] = ("Only %d of this hour's %s readings of GitHub's public information are left at this internet "
+                         "address. Until %s the panel looks there only when you press Get latest or Send to GitHub."
+                         % (c[0], c[1], hhmm(c[2])))
         branch = st.get("branch")
         d["pr"] = next((p for p in d["prs"] if p["head"] == branch), None)
         d["compare_url"] = None
@@ -1682,8 +1872,17 @@ class App:
                             "problems": [], "live": ""}
         self.httpd = None
         self.stopping = threading.Event()
-        self._gh_wanted = threading.Event()
-        self._gh_fast_until = 0
+        # Looks at GitHub's public information (see GH_IDLE and its neighbours for the rules).
+        self._gh_wanted = threading.Event()     # wakes the thread that looks
+        self._gh_ask = "start"                  # a look that is owed: at the start, after Get latest, after a change there
+        self._gh_watch = None                   # GitHub's rebuild of one change, followed until it has ended
+        self._gh_full = 0                       # when the pull requests and rebuilds were last asked for together
+        self._gh_sig = None                     # GitHub's branches as they stood at that look
+        self._prs_known = None                  # the pull requests that were open at that look
+        self._pr_opened = {}                    # pull requests opened since the look before: number -> when it was seen
+        self._gh_followed = set()               # changes whose rebuild has been followed, or looked for, once
+        self._page_shown = 0                    # when a page that is shown last asked for the state
+        self._page_back = 0                     # the person has just come back to the page (2: from GitHub's pages)
         self._files_cache = (0, None)
         self._waiting = (None, [])
         self.build_proc = None
@@ -1805,7 +2004,9 @@ class App:
 
     # ---- actions -------------------------------------------------------
 
-    def act(self, label, fn):
+    def act(self, label, fn, look=False):
+        """Run one action.  `look`: the action asks what is new on GitHub, so its public information
+        is read afterwards as well."""
         if not self.action_lock.acquire(False):
             return {"ok": False, "busy": True,
                     "summary": "Still working on \"%s\". Wait for it to finish." % ((self.busy or {}).get("label") or "another action")}
@@ -1831,9 +2032,175 @@ class App:
         if res.get("files_changed") and not self.lean.restart_if_project_changed():
             self.lean.close_doc()          # what the open file imports may have changed
         if res.get("pushed"):
-            self._gh_fast_until = time.time() + 240
+            try:
+                self.follow_rebuild()           # GitHub now rebuilds what was sent
+            except Exception:
+                self.errors.append(traceback.format_exc())
+        elif look and self._gh_ask != "start":
+            self._gh_ask = "asked"
         self._gh_wanted.set()
         return res
+
+    # ---- looks at GitHub's public information -----------------------------
+    #
+    # Each look costs one or two of the 60 readings an hour that GitHub allows an internet address.
+    # The panel looks: when it starts; after Get latest; while GitHub rebuilds a change that was
+    # sent (the rebuilds alone, at growing intervals, until the rebuild has ended); when the person
+    # comes back to the page; when its own fetch finds that something changed on GitHub; and every
+    # ten minutes while the page is shown.  It keeps the hour's last readings for Get latest and
+    # Send, and it does not ask before a time that GitHub has named.
+
+    def page_seen(self, shown, back, now=None):
+        """The page asked for the state: `shown` when it is in front of the person; `back` when the
+        person has just returned to it (2: from one of GitHub's pages, reached by a link of the panel)."""
+        if shown:
+            self._page_shown = time.time() if now is None else now
+        if back:
+            self._page_back = max(int(self._page_back), int(back))
+            self._gh_wanted.set()
+
+    def _remote_sig(self):
+        return tuple(sorted(self.git.branches()["remote_sha"].items()))
+
+    def follow_rebuild(self, sha=None, branch=None, since=None, read=None, merged=False, soon=False):
+        """Follow GitHub's rebuild of one change until it has ended: the change that was just sent;
+        or (with `sha`, begun at `since`, last read at `read`) one that the page shows as running;
+        or (with `merged`) the rebuild "as merged" that GitHub makes when a pull request is opened;
+        or (with `soon`) one that GitHub does not list yet but is about to."""
+        now = time.time()
+        sent = sha is None
+        if not self.github.repo():
+            return
+        if sent:
+            branch = self.git.status().get("branch")
+            sha = self.git.rev("refs/remotes/origin/" + branch) if branch else None
+            if self._gh_sig is not None:
+                self._gh_sig = self._remote_sig()          # that this branch moved on GitHub is no news
+        if not sha:
+            return
+        with self.github.lock:
+            runs = list(self.github.data.get("runs") or [])
+        times = watch_times(GitHub.expected_seconds(runs, branch))
+        since = now if since is None else min(since, now)
+        ahead = next((t for t in times if t > now - since), None)
+        if ahead is None:
+            return                                          # it began too long ago: the ordinary looks will do
+        stale = not sent and not merged and (read is None or now - read > 30)
+        first = now if stale else min(since + ahead, now + 10) if soon else since + ahead
+        self._gh_watch = {"sha": sha, "since": since, "times": times, "next": first, "merged": merged}
+        self._gh_followed.add(sha)
+        self._gh_wanted.set()
+
+    def _gh_due(self, now):
+        """The look that is due now: "full" (the pull requests and the rebuilds: two readings),
+        "runs" (the rebuilds alone: one reading), or None."""
+        gh = self.github
+        shown = now - self._page_shown < 20
+        back, self._page_back = self._page_back, 0
+        w = self._gh_watch
+        ask = self._gh_ask
+        if now < gh.wait_until:                             # GitHub has named a time: not before then
+            return None
+        if gh.wait_due:                                     # that time has come
+            if not (shown or w or ask == "start"):
+                return None                                 # nobody is there to see it: when the page is shown again
+            gh.wait_due, self._gh_ask = False, None
+            return "full"
+        if ask == "start":
+            self._gh_ask = None
+            return "full"
+        if ask == "asked":
+            self._gh_ask = None
+            # Not twice within seconds, unless Get latest has just brought something new from GitHub.
+            if now - self._gh_full >= GH_AGAIN or (self._gh_sig is not None and self._remote_sig() != self._gh_sig):
+                return "full"
+        if w and now >= w["next"]:
+            read = gh.data.get("runs_seen") or 0
+            if 0 <= now - read < 8 and not gh.data.get("error"):
+                self._gh_watched(gh.data, now)              # the rebuilds were read seconds ago, by another look: that will do
+            else:
+                return "runs" if (gh.data.get("seen") and not gh.data.get("error")) else "full"
+        if gh.sparing(now):                                 # few readings left: only what the person asks for
+            return None
+        if ask == "changed" and shown and now - self._gh_full >= GH_BACK:
+            return "full"
+        if back:
+            # Back from GitHub's own pages, where a pull request may just have been opened or merged:
+            # that is worth a look almost at once.  Back from anywhere else: not within a minute.
+            least = GH_AGAIN if back == 2 else GH_BACK if gh.comfortable(now) else GH_BACK_LOW
+            if now - self._gh_full >= least:
+                return "full"
+        if shown:
+            every = GH_RETRY[min(gh.misses, len(GH_RETRY)) - 1] if gh.misses else GH_IDLE
+            if now - self._gh_full >= every:
+                return "full"
+        return None
+
+    def _gh_look(self, why, now):
+        d = self.github.refresh(runs_only=(why == "runs"), now=now)
+        if why != "runs":
+            self._gh_full = now
+            if self._gh_ask == "changed":
+                self._gh_ask = None
+            if not d.get("error"):
+                self._gh_sig = self._remote_sig()
+                # A pull request that was not there at the look before has been opened meanwhile.
+                numbers = {p.get("number") for p in d["prs"]}
+                opened = {k: t for k, t in self._pr_opened.items() if now - t < 600}
+                if self._prs_known is not None:
+                    opened.update({k: now for k in numbers - self._prs_known})
+                self._prs_known, self._pr_opened = numbers, opened
+        self._gh_watched(d, now)
+        return d
+
+    def _gh_watched(self, d, now):
+        """After a look: has the rebuild that is being followed ended?  If not, when to ask next."""
+        w, gh = self._gh_watch, self.github
+        if not w:
+            return
+        el = now - w["since"]
+        seen = not d.get("error")
+        found = GitHub._rebuilds(d["runs"], w["sha"]) if seen else None
+        # Is the rebuild that is awaited on GitHub's list?  (For a pull request just opened: the one "as merged".)
+        listed = bool(found) and (found[4] is not None or not w.get("merged"))
+        ahead = next((t for t in w["times"] if t > el + 3), None)
+        if seen and not listed and el < 30:
+            ahead = min(ahead or GH_WATCH_FOR, el + 12)     # GitHub lists a rebuild within seconds: ask again soon
+        over = (ahead is None                               # followed long enough: the ordinary looks go on
+                or (seen and listed and found[0] != "running" and el >= 20)        # it has ended
+                or (seen and not listed and el >= 90)       # GitHub lists no such rebuild
+                # GitHub answered, and not with its limit: a private repository, say.  Asking again changes nothing.
+                or (not seen and not gh.misses and not gh.wait_due))
+        if not over:
+            w["next"] = w["since"] + ahead
+        elif self._gh_watch is w:                           # (a newer Send may have replaced it meanwhile)
+            self._gh_watch = None
+
+    def _follow_if_running(self, view, branch, remote_sha, now):
+        """The page shows a rebuild as running that is not being followed: it was sent from elsewhere,
+        or before the panel started.  Follow it, so that its end is seen."""
+        rb = view.get("rebuild") or {}
+        began = rb.get("started")
+        if self._gh_watch or not remote_sha or view.get("unseen"):
+            return
+        if rb.get("state") == "running":
+            if began is not None and -120 <= now - began < GH_WATCH_FOR:
+                self.follow_rebuild(sha=remote_sha, branch=branch, since=began, read=view.get("runs_seen"))
+            return
+        # The pull request of this branch was opened since the look before.  GitHub then rebuilds the
+        # branch once more, as the project would be after merging: follow that as after a Send.
+        opened = self._pr_opened.pop((view.get("pr") or {}).get("number"), None)
+        if opened is not None and "merged" not in rb and now - opened < 120:
+            self.follow_rebuild(sha=remote_sha, branch=branch, since=opened, merged=True)
+            return
+        # A change that reached GitHub minutes ago and has no rebuild on GitHub's list yet: one that was
+        # merged on GitHub's page, say, and that Get latest has just brought.  GitHub is about to list
+        # its rebuild.  Looked for once.
+        if rb.get("state") == "none" and remote_sha not in self._gh_followed:
+            self._gh_followed.add(remote_sha)
+            when = self.git.commit_time(remote_sha)
+            if when is not None and -120 <= now - when < 600:
+                self.follow_rebuild(sha=remote_sha, branch=branch, since=when, read=view.get("runs_seen"), soon=True)
 
     def do_action(self, body):
         res = self._do_action(body)
@@ -1844,7 +2211,7 @@ class App:
         name = body.get("name")
         g = self.git
         if name == "get":
-            return self.act("Get latest", g.get_latest)
+            return self.act("Get latest", g.get_latest, look=True)
         if name == "replay":
             return self.act("Put my changes after GitHub's", g.replay)
         if name == "record":
@@ -2154,8 +2521,14 @@ class App:
                 nxt = "record"
             elif g.get("unsent") and not st.get("on_default"):
                 nxt = "send"
+        gh = self.github.view(st, remote_sha) if st["ok"] else None
+        if gh:
+            try:
+                self._follow_if_running(gh, st["branch"], remote_sha, now)
+            except Exception:
+                self.errors.append(traceback.format_exc())
         out = {"panel": {"version": VERSION, "newer": newer_version(), "python": platform.python_version(), "system": platform.platform()},
-               "project": info, "git": g, "github": self.github.view(st, remote_sha) if st["ok"] else None,
+               "project": info, "git": g, "github": gh,
                "lean": self.lean.status(), "build": {k: v for k, v in self.build_state.items()},
                "mathlib": fetch,
                "busy": busy, "activity": self.activity.recent(12), "next": nxt, "now": now}
@@ -2199,6 +2572,16 @@ class App:
         lines.append("GitHub: repo %s; pull request for this branch: %s; rebuild: %s; note: %s"
                      % (gh.get("repo"), (gh.get("pr") or {}).get("number") or gh.get("unseen"),
                         (gh.get("rebuild") or {}).get("text"), gh.get("error")))
+        hub, t_, followed = self.github, time.time(), self._gh_watch
+        clock_ = lambda t: time.strftime("%H:%M:%S", time.localtime(t))
+        c = hub.left(t_)
+        lines.append("GitHub's public information: this panel asked %d time(s) in the last hour, %d since it started; "
+                     "GitHub's count for this internet address: %s; pull requests and rebuilds last read: %s%s%s"
+                     % (sum(1 for a in list(hub.asked) if a > t_ - 3600), hub.asks,
+                        "%d of %s left until %s" % (c[0], c[1], clock_(c[2])) if c else "not known",
+                        clock_(gh["seen"]) if gh.get("seen") else "never",
+                        "; GitHub answers again at %s" % clock_(hub.wait_until) if t_ < hub.wait_until else "",
+                        "; following the rebuild of %s" % followed["sha"][:7] if followed else ""))
         ls = self.lean.status()
         lines += ["", "Lean: %s %s" % (ls["status"], ls["detail"])]
         if ls["stderr"]:
@@ -2225,29 +2608,40 @@ class App:
 
     # ---- background work -------------------------------------------------
 
+    def _auto_fetch(self):
+        """Every five minutes Git asks GitHub what is new.  That goes through Git's own sign-in and
+        does not count against the readings of GitHub's public information."""
+        if not self.action_lock.acquire(False):
+            return None
+        try:
+            rec = []
+            f = self.git.fetch(rec, background=True)
+            self.activity.add("Look at GitHub (automatic)", f["ok"], f["text"] or "Looked at GitHub.", rec, quiet=True)
+            # Git has shown that something changed on GitHub since its pull requests and rebuilds
+            # were read: they may have changed too.
+            if f["ok"] and self._gh_sig is not None and not self._gh_ask and self._remote_sig() != self._gh_sig:
+                self._gh_ask = "changed"
+            return f
+        finally:
+            self.action_lock.release()
+
     def _background(self):
         next_fetch = time.time() + 1.5
-        next_gh = time.time() + 1.5
+        first_look = time.time() + 1.5
         while not self.stopping.is_set():
             now = time.time()
             try:
                 if now >= next_fetch:
                     next_fetch = now + 300
-                    if self.action_lock.acquire(False):
-                        try:
-                            rec = []
-                            f = self.git.fetch(rec, background=True)
-                            self.activity.add("Look at GitHub (automatic)", f["ok"], f["text"] or "Looked at GitHub.", rec, quiet=True)
-                        finally:
-                            self.action_lock.release()
-                if now >= next_gh or self._gh_wanted.is_set():
-                    self._gh_wanted.clear()
-                    d = self.github.refresh()
-                    running = any(w.get("status") != "completed" for w in d.get("runs", [])[:5])
-                    next_gh = time.time() + (15 if (running or time.time() < self._gh_fast_until) else 300)
+                    self._auto_fetch()
+                if now >= first_look:
+                    why = self._gh_due(time.time())
+                    if why:
+                        self._gh_look(why, time.time())
             except Exception:
                 self.errors.append(traceback.format_exc())
-            self._gh_wanted.wait(2.0)
+            self._gh_wanted.wait(1.0 if self._gh_watch else 2.0)
+            self._gh_wanted.clear()
 
     # ---- running ---------------------------------------------------------
 
@@ -2397,6 +2791,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/ping":
                 return self._json(200, {"ok": True, "project": app.root, "version": VERSION})
             if u.path == "/api/state":
+                app.page_seen(q.get("shown") == "1", {"1": 1, "2": 2}.get(q.get("back"), 0))
                 return self._json(200, app.state(q.get("file")))
             if u.path == "/api/files":
                 return self._json(200, {"files": app.files(fresh=True)})

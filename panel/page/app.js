@@ -41,7 +41,8 @@
   }
   function extLink(text, url) {
     if (typeof url !== "string" || url.indexOf("https://") !== 0) return el("span", { text });
-    return el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text });
+    // What the person does on GitHub's own pages (open a pull request, merge one) is read on their return.
+    return el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text, onclick: () => { S.wentOut = true; } });
   }
   const nowS = () => Date.now() / 1000;
   // A length of time in words: 45 s, 1 min 32 s, 2 h 5 min.
@@ -70,6 +71,8 @@
     leanSent: null, leanBusy: false, leanAgain: false, leanTimer: null, leanView: null, lastLean: null,
     editor: null, abbr: {}, busy: false, down: false, stopped: false, notice: null, noticeTimer: null,
     showActivity: false, pollTimer: null, refreshing: null, noteKind: null, keepMine: null, loading: 0, rev: null,
+    back: 1,             // the person has just come to the page, or back to it (2: from GitHub's pages): said with the next request
+    wentOut: false,      // a link to one of GitHub's pages was clicked
     // Waits and their ends (see "waits and their ends" below).
     rebuildWait: null, rebuildHead: null, leanWait: null, fetching: false, fetchSeen: undefined, marks: {}, busyName: null,
     titleNote: "", seenFor: 0, notify: false, sampleDue: false, loads: 0, chipsSig: null, bannerSig: null,
@@ -799,7 +802,11 @@
       name.appendChild(el("a", { href: "#", text: w.name, title: "Open this branch in the panel", onclick: e => { e.preventDefault(); switchTo(w.name); } }));
     }
     const last = el("div", { class: "sub" });
-    if (b === "passed" || b === "failed" || b === "running") last.appendChild(el("span", { class: b === "failed" ? "bad" : "", text: "rebuild " + b }));
+    if (b === "passed" || b === "failed" || b === "running") {
+      // A rebuild that ran when GitHub was last read may have ended since: say how old that is.
+      const old = b === "running" && gh.runs_seen && now - gh.runs_seen > 90;
+      last.appendChild(el("span", { class: b === "failed" ? "bad" : "", text: "rebuild " + b + (old ? " " + ago(gh.runs_seen, now) : "") }));
+    }
     if (gh.unseen !== "Not shown") {
       if (last.firstChild) last.appendChild(document.createTextNode(" · "));
       if (pr) last.appendChild(extLink("pull request #" + pr.number, pr.url));
@@ -809,13 +816,32 @@
       el("div", { class: "sub", text: plural(w.ahead, "change") + " · last by " + w.author + (w.time ? ", " + ago(w.time, now) : "") }), last);
   }
 
+  // When the pull requests and rebuilds were last read from GitHub.  The line stands apart from the
+  // list below it, so that the passing minutes do not redraw that list under a click.
+  function renderGhRead() {
+    const st = S.st, gh = (st && st.github) || {}, n = $("ghRead");
+    let text = "", title = "";
+    if (gh.repo && gh.seen) {
+      text = "Pull requests and rebuilds: read " + ago(gh.seen, st.now) + ".";
+      title = "The panel reads them when it starts, after Get latest, when you come back to this page, and every ten minutes while the page is shown. "
+            + "After Send to GitHub it follows the rebuild until it has ended.";
+      const c = gh.count;
+      if (c) title += " GitHub allows " + c.of + " readings an hour from one internet address; " + c.left + " are left until " + clock(c.until + 59) + ".";
+    }
+    if (n.textContent !== text) n.textContent = text;
+    if (n.title !== title) n.title = title;
+    n.hidden = !text;
+  }
+
   function renderGithub() {
     const st = S.st;
     if (!st) return;
+    renderGhRead();
     const g = st.git, gh = st.github || {};
     const box = el("div");
     if (gh.repo) box.appendChild(el("div", { class: "line" }, extLink(gh.repo, gh.url)));
-    if (gh.error) box.appendChild(el("div", { class: "line small muted", text: gh.error }));
+    if (gh.error) box.appendChild(el("div", { class: "line small muted", id: "ghError", text: gh.error }));
+    if (gh.note) box.appendChild(el("div", { class: "line small muted", id: "ghNote", text: gh.note }));
     if (gh.pr) box.appendChild(el("div", { class: "line" }, "Pull request: ", extLink("#" + gh.pr.number + " " + gh.pr.title, gh.pr.url)));
     else if (gh.compare_url && g.on_github && !g.on_default) {
       box.appendChild(el("div", { class: "line" }, gh.unseen ? "Whether this branch has a pull request was not seen. " : "No pull request for this branch yet. ", extLink("Open one on GitHub", gh.compare_url)));
@@ -1576,7 +1602,13 @@
     while (S.refreshing) { try { await S.refreshing; } catch (e) { /* ignore */ } }
     S.refreshing = (async () => {
       try {
-        await applyState(await api("/api/state" + (S.file ? "?file=" + encodeURIComponent(S.file.path) : "")));
+        // The program reads GitHub's public information of its own accord only while this page is
+        // shown, and afresh when the person comes back to it.
+        const q = [];
+        if (S.file) q.push("file=" + encodeURIComponent(S.file.path));
+        if (!document.hidden) q.push("shown=1");
+        if (S.back) { q.push("back=" + S.back); S.back = 0; }
+        await applyState(await api("/api/state" + (q.length ? "?" + q.join("&") : "")));
       } catch (e) {
         /* api() already told the user */
       }
@@ -1636,7 +1668,9 @@
     renderSound();
     setInterval(tick, 1000);
     window.addEventListener("beforeunload", beforeUnload);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+    const cameBack = () => { if (!document.hidden) { S.back = S.wentOut ? 2 : (S.back || 1); S.wentOut = false; poll(); } };
+    document.addEventListener("visibilitychange", cameBack);       // from another tab
+    window.addEventListener("focus", cameBack);                     // from another window or program
     await refresh();
     await loadFiles();
     renderAll();

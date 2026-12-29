@@ -1,6 +1,6 @@
 # Lean panel
 
-One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.9, 28 December 2026. Written by Claude at Larry's request.
+One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.9.1, 29 December 2026. Written by Claude at Larry's request.
 
 It is a second, narrower front panel over the same two programs that VS Code drives: Git, which talks to GitHub, and Lean. VS Code does not need to be open. Close a file in VS Code before you edit it in the panel, so that two editors do not hold different versions.
 
@@ -55,13 +55,13 @@ Some things take long enough to walk away from: GitHub's rebuild after **Send to
 
 Apart from GitHub's rebuild and the fetch of Mathlib, a wait shorter than five seconds ends without any of this. In Lean's box the count starts afresh with each keystroke, so the time given is the time since your last keystroke, and a check that ends within five seconds of it is not announced. There is one exception. If Lean had kept you waiting five seconds or more before that keystroke, the end is announced all the same, without a time (the page cannot know whether the keystroke made Lean begin again). "Ready" in Lean's box means that Lean has checked the text as it stands in the editor now.
 
-The panel asks GitHub every 15 seconds while a rebuild runs, so its end can show up to 15 seconds late. Some browsers slow down a page that is not in front; the tab's title and the notification can then come up to a minute late.
+After **Send to GitHub** the panel asks GitHub about the rebuild after ten seconds, and then most closely around the time that the last rebuild took. So the end of a rebuild that takes about as long as the last one shows some 10 to 25 seconds late, and one that ends much earlier or later than that can show up to two minutes late. A rebuild is followed for a quarter of an hour; the end of a longer one shows at the panel's next ordinary reading. (Why it does not ask more often: see **How often the panel reads GitHub** below.) Some browsers slow down a page that is not in front; the tab's title and the notification can then come up to a minute late.
 
 ## The buttons, and the commands behind them
 
 | Button | What it does | Commands |
 |---|---|---|
-| Get latest | Looks at GitHub and brings new changes of this branch to your Mac | `git fetch --prune origin`, then `git merge --ff-only` |
+| Get latest | Looks at GitHub and brings new changes of this branch to your Mac. The pull requests and rebuilds are read afresh as well | `git fetch --prune origin`, then `git merge --ff-only` |
 | Check whole project | Lets Lean check every file, as GitHub does after each push | `lake build` |
 | Save (above the file) | Writes your edits to the file | none |
 | Record my change | Records the chosen files on your Mac, with your name, the time and a message. Git calls this a commit | `git add`, then `git commit` |
@@ -81,7 +81,7 @@ If your Mac and GitHub have both recorded changes, **Get latest** offers to put 
 
 Several people, and Claude, each send branches to GitHub. Three things on the page are about that.
 
-**Waiting on GitHub.** At the left, under **On GitHub**, the page lists every branch on GitHub whose changes `main` does not hold yet: the work that waits for a decision. For each it says how many changes it has, who made the last one and when, how GitHub's rebuild of it ended, and its pull request if it has one. Click a name to open that branch in the panel. Branches that are already in `main` are only counted. The list comes from Git itself and is as fresh as the last look at GitHub: **Get latest** looks, and the panel looks by itself every five minutes. The rebuild and the pull request come from GitHub's public information.
+**Waiting on GitHub.** At the left, under **On GitHub**, the page lists every branch on GitHub whose changes `main` does not hold yet: the work that waits for a decision. For each it says how many changes it has, who made the last one and when, how GitHub's rebuild of it ended, and its pull request if it has one. Click a name to open that branch in the panel. Branches that are already in `main` are only counted. The list comes from Git itself and is as fresh as the last look at GitHub: **Get latest** looks, and the panel looks by itself every five minutes. The rebuild and the pull request come from GitHub's public information, which the panel reads more sparingly (see **How often the panel reads GitHub** below). A rebuild that was running when it was last read is shown with the age of that reading, for example "rebuild running 4 min ago".
 
 **Bring main into this branch.** While you work on a branch, `main` can move on, because someone's pull request is merged. The page then says so under **On GitHub**: "main has 2 changes that this branch lacks", with the link **Bring them into this branch**. The Branch menu has the same entry, and **Get latest** mentions it. Use it when you want to build on what has arrived in `main`, or when GitHub's rebuild of your pull request fails after merging.
 
@@ -93,6 +93,26 @@ Several people, and Claude, each send branches to GitHub. Three things on the pa
 Two people who each add lines at the end of the same file have changed the same place. So keep a log file of your own, by person or by session, and do not add to a shared one from two branches at once.
 
 **Two rebuilds of a pull request.** GitHub rebuilds every change that is sent, as it was sent. For a branch with a pull request it also rebuilds the project as it would be after merging into `main`. The box **GitHub's rebuild** reads "Passed" only when both passed, and the line below says which is meant: "alone and merged into main", or for example "merged into main it fails; alone it passed". Two limits. GitHub makes the merged rebuild when the pull request is opened and at each later **Send to GitHub**, not when `main` moves on afterwards. And when `main` and the branch changed the same lines, GitHub makes no merged rebuild at all; the pull request's page then says that the branch has conflicts.
+
+## How often the panel reads GitHub
+
+The panel learns about GitHub in two ways. Through Git, with your sign-in: **Get latest**, **Send to GitHub**, and a look of its own every five minutes. That tells it which branches and changes are there, and GitHub sets no narrow limit on it. And from GitHub's public information, without a sign-in: the pull requests and the results of GitHub's rebuilds. For that GitHub allows 60 readings an hour from one internet address, and everyone at the address shares them: two panels in one house or one hotel, and strangers on the same network. A look costs two readings (the pull requests, the rebuilds); a look at the rebuilds alone costs one.
+
+So the panel reads GitHub's public information only
+
+- when it starts;
+- after **Get latest** (not twice within 20 seconds, unless Get latest brought something);
+- while GitHub rebuilds the newest change of the branch you are on: the rebuilds alone, a few times, until that rebuild has ended (two to five readings as a rule). That is so after **Send to GitHub**; after you have opened a pull request, when GitHub rebuilds the branch once more as it would be after merging; and when **Get latest** has brought a change that reached GitHub minutes ago, for example a pull request merged there;
+- when you come back to its page from another tab or program, unless it read within the last minute (within the last five minutes, once fewer than half of the hour's readings are left). After a click on one of the panel's links to GitHub's pages (a pull request, a rebuild, "Open one on GitHub") it reads on your return unless it read within the last 20 seconds: there you may just have opened or merged a pull request;
+- when its look through Git finds that something changed on GitHub;
+- every ten minutes while its page is shown. A page that is not shown (another tab is in front, or the window is minimised) costs nothing.
+
+Under **On GitHub** the page says when the pull requests and rebuilds were last read; rest the mouse on that line to see GitHub's count of the readings left.
+
+- **When fewer than 15 are left**, the panel stops reading of its own accord and keeps the rest for **Get latest** and **Send to GitHub**. The page says so, and until when.
+- **When none are left**, the page gives the time at which GitHub answers again. Until then the panel asks nothing, and the boxes show what was last seen ("#13, open when last seen"). When the time has come the panel looks by itself. Git is not affected: **Get latest** and **Send to GitHub** work as always.
+
+Up to version 0.9 the panel read after every action, every five minutes, and every 15 seconds for four minutes after each Send. One Send cost 32 readings, and on 29 December 2026 one morning's trial used up the hour's 60. One working session of seven minutes (start, a Send with its rebuild, a pull request opened with its rebuild, Get latest) took 42 readings in version 0.9 and takes 12 in this one, measured against a stand-in for GitHub.
 
 ## A project that uses Mathlib
 
@@ -132,16 +152,17 @@ When Git is in a state the panel does not know (a half-finished merge, a conflic
 ## Limits of this version
 
 - Lean's display is plain text: no hovering over a name, no completion of names.
-- Pull requests and rebuild results come from GitHub's public information, which the panel reads with the program `curl` from `api.github.com`. Git itself uses another address, `github.com`. A firewall can therefore let one through and stop the other: allow `curl` to reach `api.github.com`. For a private repository they are not shown.
+- Pull requests and rebuild results come from GitHub's public information, which the panel reads with the program `curl` from `api.github.com`. Git itself uses another address, `github.com`. A firewall can therefore let one through and stop the other: allow `curl` to reach `api.github.com`. For a private repository they are not shown. GitHub limits these readings to 60 an hour for each internet address (see **How often the panel reads GitHub**); on a network shared with many people the hour's readings can be used up by others, and the panel can then only wait.
 - The panel cannot tell a complete set of Mathlib's compiled files from one that another program left half unpacked. It knows of a fetch that it began itself and that did not finish.
 - Notifications depend on the browser and on macOS allowing them; the panel can only ask.
 - New files cannot be created in the panel.
-- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Also with two projects that use Mathlib (Lean 4.35.0 and 4.37.0-rc2). On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. On 23 December 2026 it was started, from inside the project, on a Mac with an Apple chip. On 24 and 25 December 2026 it went through Save, Record and Send, and through a trial with a project that uses Mathlib, on that Mac and on a second Intel Mac (macOS Sonoma, Firefox). The signals for waits and Fetch Mathlib (version 0.6) were tested on Linux with Chrome, the fetch also against Mathlib's own server. On 26 December 2026 they were tried on the Mac with the Apple chip, in Firefox: Lean's waits, Fetch Mathlib and the tab's title. The signal for GitHub's rebuild has not been seen on a Mac yet. Version 0.7 (the sound, and corrections to the waits) and version 0.8 (the version on the page) were tested on Linux with Chrome; the sound was also heard on two Macs, in Firefox. Version 0.9 (the work that waits, bringing `main` into a branch, the two rebuilds, Copy this line for Claude) was tested on Linux with Chrome against a stand-in for GitHub; it has not run on a Mac yet. Not yet tried in Safari.
+- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Also with two projects that use Mathlib (Lean 4.35.0 and 4.37.0-rc2). On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. On 23 December 2026 it was started, from inside the project, on a Mac with an Apple chip. On 24 and 25 December 2026 it went through Save, Record and Send, and through a trial with a project that uses Mathlib, on that Mac and on a second Intel Mac (macOS Sonoma, Firefox). The signals for waits and Fetch Mathlib (version 0.6) were tested on Linux with Chrome, the fetch also against Mathlib's own server. On 26 December 2026 they were tried on the Mac with the Apple chip, in Firefox: Lean's waits, Fetch Mathlib and the tab's title. The signal for GitHub's rebuild has not been seen on a Mac yet. Version 0.7 (the sound, and corrections to the waits) and version 0.8 (the version on the page) were tested on Linux with Chrome; the sound was also heard on two Macs, in Firefox. Version 0.9 (the work that waits, bringing `main` into a branch, the two rebuilds, Copy this line for Claude) was tested on Linux with Chrome against a stand-in for GitHub. On 29 December 2026 it ran on a Mac: the work that waits and bringing `main` into a branch were seen there, and GitHub's limit was met. Version 0.9.1 (fewer readings of GitHub's public information, and GitHub's own time when none are left) was tested on Linux with Chrome against a stand-in that keeps GitHub's count; it has not run on a Mac yet. Not yet tried in Safari.
 
 ## For whoever maintains it
 
 - `panel.py` is the whole program: Python 3.8 or later, standard library only.
 - `page/` is the page. `page/editor.bundle.js` is built from `src/editor-entry.js`; see `src/README.md`.
+- The rules for reading GitHub's public information are the numbers `GH_IDLE` and its neighbours in `panel.py`, above the class `GitHub`, and the methods `_gh_due` and `_gh_watched` of the class `App`. Their tests are the class `ReadingTests`.
 - `tests/test_panel.py` runs the program against a stand-in for GitHub: `python3 panel/tests/test_panel.py`. The Lean tests need `lake` on the PATH. The tests of Fetch Mathlib use stand-ins for `lake` and `curl` and download nothing.
 - While it fetches Mathlib's compiled files the panel keeps a note, `.lake/panel-mathlib-fetch`, in the project. A note that is still there when no fetch runs means that a fetch was cut short. Whether Mathlib's files are there is judged by the folder `Mathlib` (or the file `Mathlib.olean`) under `.lake/packages/mathlib/.lake/build/lib`, not by that folder being non-empty: the fetching program is compiled into it first.
 

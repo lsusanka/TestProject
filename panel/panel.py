@@ -30,7 +30,7 @@ import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.9.1 (29 December 2026)"
+VERSION = "0.9.2 (29 December 2026)"
 PROGRAM = os.path.abspath(__file__)
 HERE = os.path.dirname(PROGRAM)
 PAGE_DIR = os.path.join(HERE, "page")
@@ -112,13 +112,14 @@ def child_env(for_git=False):
     return env
 
 
-def run(argv, cwd, env=None, timeout=60, shown=None):
-    """Run one program and wait for it.  Never uses a shell."""
+def run(argv, cwd, env=None, timeout=60, shown=None, stdin=None):
+    """Run one program and wait for it.  Never uses a shell.  `stdin`: bytes for its standard input;
+    they are in no record of the run."""
     t0 = time.time()
     res = {"argv": argv, "shown": shown or " ".join(shlex.quote(a) for a in argv),
            "code": None, "out": "", "err": "", "timed_out": False}
     try:
-        p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              start_new_session=(os.name == "posix"))
     except OSError as e:
@@ -126,7 +127,7 @@ def run(argv, cwd, env=None, timeout=60, shown=None):
         res["seconds"] = 0.0
         return res
     try:
-        out, err = p.communicate(timeout=timeout)
+        out, err = p.communicate(input=stdin, timeout=timeout)
     except subprocess.TimeoutExpired:
         res["timed_out"] = True
         try:
@@ -1504,17 +1505,31 @@ GH_COMFORT = 30
 GH_RESERVE = 15              # the hour's last readings are kept for Get latest and Send
 GH_AGAIN = 20                # Get latest right after a look needs no second one; nor does a return from GitHub's pages
 GH_RETRY = (60, 120, 300, 600)      # after a look that did not reach GitHub, or a refusal that names no time
+# Signed with the person's token, readings are counted for the person: 5,000 an hour.  Then the panel
+# can afford to look more often.
+GH_AMPLE = 1000              # an allowance of at least this many an hour, with at least GH_AMPLE_LEFT left, is ample
+GH_AMPLE_LEFT = 200
+GH_IDLE_AMPLE = 120          # of its own accord, while its page is shown: every two minutes
+GH_BACK_AMPLE = 10           # when the person comes back to the page, unless it looked this recently
+GH_AGAIN_AMPLE = 5
+GH_SECOND = 30               # and once more this long after a return from GitHub's own pages
+GH_WATCH_AMPLE = (10, 180, 30)      # a rebuild: every 10 seconds for three minutes, then every 30
+GH_SIGN_PAUSE = 900          # Git did not answer when asked for the token: not asked again for a quarter of an hour
 GH_WATCH_FOR = 900           # GitHub's rebuild of a change is followed for a quarter of an hour at most
 GH_WATCH_BLIND = (10, 25, 45, 75, 120, 180, 240)
 GH_WATCH_LATE = (12, 25, 45, 75, 120)
 GH_WATCH_STEP = 120          # and never more seldom than this, so that its end shows at most two minutes late
 
 
-def watch_times(expected=None):
+def watch_times(expected=None, ample=False):
     """When to ask GitHub about its rebuild of a change, in seconds after the change was sent.
 
     Without an expectation: often at first, then every two minutes.  When an earlier rebuild shows how
-    long one takes: once at the start, every two minutes until that long has passed, then closely."""
+    long one takes: once at the start, every two minutes until that long has passed, then closely.
+    With an ample allowance (a sign-in): every ten seconds at first, whatever is expected."""
+    if ample:
+        step, until, later = GH_WATCH_AMPLE
+        return list(range(step, until + 1, step)) + list(range(until + later, GH_WATCH_FOR, later))
     if not expected or expected <= 0:
         times = list(GH_WATCH_BLIND)
     else:
@@ -1553,11 +1568,78 @@ class GitHub:
         self.misses = 0                 # looks in a row that did not reach GitHub
         self.asks = 0                   # how often this panel has asked GitHub since it started
         self.asked = collections.deque(maxlen=600)       # when this panel asked GitHub, for the report
+        self.readings = collections.deque(maxlen=60)     # (when, what, GitHub's answer, signed or not), for the report
+        self.signed = False             # GitHub's last answer was to a signed reading
+        self.unsigned_why = None        # why the readings are not signed, in words for the person
+        self.sign_trouble = False       # ... and that reason is one the person should see on the page
+        self.sign_off_until = 0         # Git did not answer: it is not asked again before this time
+        self.refused = None             # a digest of the token that GitHub refused, so that it is not offered again
 
     def repo(self):
         url = self.app.git.remote_url()
         m = re.search(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url)
         return (m.group(1), m.group(2)) if m else None
+
+    # ---- the sign-in -----------------------------------------------------
+    #
+    # Git keeps the person's GitHub token (on a Mac in the keychain) and uses it for Get latest and
+    # Send.  The panel asks Git for it each time it reads, hands it to GitHub with that reading, and
+    # forgets it.  A signed reading is counted for the person (5,000 an hour), not for the internet
+    # address (60 an hour, shared by everyone there).  The token goes to api.github.com and nowhere
+    # else.  It is never written to a file, never put on a command line or into the environment of a
+    # program, never shown on the page and never put into a report.
+
+    def may_sign(self):
+        """The token goes to GitHub alone: to api.github.com, over https."""
+        u = urlparse(self.api)
+        return u.scheme == "https" and u.hostname == "api.github.com" and u.port in (None, 443)
+
+    def _token(self, now):
+        """Ask Git for the GitHub token that it keeps.  None when the reading is to go unsigned;
+        self.unsigned_why then says why."""
+        if not self.may_sign():
+            self.unsigned_why = "This panel does not read from api.github.com."
+            return None
+        if now < self.sign_off_until:
+            return None                                     # (Git did not answer a while ago: unsigned_why stands)
+        # The question is put as Git itself puts it before Get latest: for github.com, with the project's
+        # path, and for the person whom the project's address names, if it names one.
+        rp = self.repo()
+        who = re.match(r"https://([A-Za-z0-9][A-Za-z0-9-]{0,38})@github\.com/", self.app.git.remote_url() or "")
+        ask = ("protocol=https\nhost=github.com\n" + ("username=%s\n" % who.group(1) if who else "")
+               + ("path=%s/%s.git\n" % rp if rp else "") + "\n")
+        r = run(["git", "-c", "core.askPass=", "credential", "fill"], self.app.root, env=child_env(for_git=True),
+                timeout=10, stdin=ask.encode("utf-8"), shown="git credential fill")
+        token = None
+        if r["code"] == 0:
+            for line in r["out"].splitlines():
+                if line.startswith("password="):
+                    token = line[len("password="):]
+        late = r["timed_out"]
+        r.clear()                                           # nothing of Git's answer is kept
+        if late:
+            self.sign_off_until = now + GH_SIGN_PAUSE
+            self.unsigned_why, self.sign_trouble = "Git did not answer when the panel asked it for the GitHub token.", True
+            return None
+        if not token:
+            self.unsigned_why, self.sign_trouble = "Git keeps no GitHub token on this Mac.", False
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9_.~+/=-]{8,400}", token):
+            self.unsigned_why, self.sign_trouble = "What Git keeps as the password for GitHub does not look like a token.", True
+            return None
+        if self._digest(token) == self.refused:
+            return None                                     # GitHub refused this very token: not offered a second time
+        self.unsigned_why, self.sign_trouble = None, False
+        return token
+
+    @staticmethod
+    def _digest(token):
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def ample(self, now=None):
+        """GitHub's count shows an allowance in the thousands: that of a signed-in person."""
+        c = self.left(now)
+        return bool(c) and (c[1] or 0) >= GH_AMPLE and c[0] >= GH_AMPLE_LEFT
 
     # ---- GitHub's limit --------------------------------------------------
 
@@ -1599,6 +1681,18 @@ class GitHub:
         self.wait_kind = kind
         self.wait_due = True
 
+    @staticmethod
+    def _said(raw):
+        try:
+            return str(json.loads(raw.decode("utf-8")).get("message", "")).lower()
+        except (ValueError, AttributeError):
+            return ""
+
+    def _is_limit(self, code, headers, raw):
+        """GitHub's refusal is about how often it is asked, not about who asks."""
+        return (headers.get("retry-after", "").isdigit() or headers.get("x-ratelimit-remaining") == "0"
+                or code == "429" or "rate limit" in self._said(raw))
+
     def _refused(self, code, headers, raw, counted, now):
         """GitHub refused to answer.  If it did so because of its limit, note until when the panel must
         stay away and return True."""
@@ -1606,10 +1700,7 @@ class GitHub:
         if after.isdigit():
             self._wait(now + min(3700, int(after)), "asked")
             return True
-        try:
-            said = str(json.loads(raw.decode("utf-8")).get("message", "")).lower()
-        except (ValueError, AttributeError):
-            said = ""
+        said = self._said(raw)
         used_up = headers.get("x-ratelimit-remaining") == "0"
         if used_up and counted:
             self._wait(self.rate["until"], "hour")
@@ -1625,18 +1716,21 @@ class GitHub:
         at = hhmm(self.wait_until)
         if self.wait_kind == "hour":
             n = self.rate.get("limit")
-            return ("GitHub limits how often its public information may be read: %s from one internet address, "
-                    "counting everyone at that address. This hour's readings are used up. GitHub answers again at %s, "
-                    "and the panel will look then. Get latest and Send are not affected."
-                    % ("%d times an hour" % n if n else "only so many times an hour", at))
+            whose = ("for one signed-in person" if (n or 0) >= GH_AMPLE
+                     else "from one internet address, counting everyone at that address")
+            return ("GitHub limits how often its public information may be read: %s %s. This hour's readings are "
+                    "used up. GitHub answers again at %s, and the panel will look then. Get latest and Send are not affected."
+                    % ("%d times an hour" % n if n else "only so many times an hour", whose, at))
         return ("GitHub limits how often its public information may be read, and has asked the panel to wait. "
                 "The panel will look again at %s. Get latest and Send are not affected." % at)
 
     # ---- reading ---------------------------------------------------------
 
-    def _get(self, path, now=None):
+    def _get(self, path, now=None, token=None):
         url = self.api + path
         began = time.time()
+        if token and self._digest(token) == self.refused:
+            token = None                                    # GitHub refused this sign-in a moment ago
         etag, cached = self.cache.get(url, (None, None))
         with tempfile.TemporaryDirectory(prefix="lean-panel-") as tmp:
             hdr, body = os.path.join(tmp, "h"), os.path.join(tmp, "b")
@@ -1645,7 +1739,16 @@ class GitHub:
                     "-H", "User-Agent: lean-project-panel"]
             if etag:
                 argv += ["-H", "If-None-Match: " + etag]
-            r = run(argv + [url], self.app.root, env=child_env(), timeout=30)
+            feed = None
+            if token:
+                # The token reaches curl on its standard input: not on its command line, where other
+                # programs on the Mac could read it, and not in a file.
+                argv += ["-K", "-"]
+                feed = ('header = "Authorization: Bearer %s"\n' % token).encode("ascii")
+            r = run(argv + [url], self.app.root, env=child_env(), timeout=30, stdin=feed)
+            feed = None
+            if token:
+                r["err"] = r["err"].replace(token, "(the token)")       # (curl does not repeat it; were it to, it stops here)
             if r["code"] != 0:
                 self.misses += 1
                 hint = ""
@@ -1670,7 +1773,18 @@ class GitHub:
         self.misses = 0
         self.asks += 1
         self.asked.append(now)
+        self.readings.append((now, "pull requests" if "/pulls" in path else "rebuilds" if "/actions/runs" in path else "?",
+                              code, bool(token)))
+        if token and code in ("401", "403") and not self._is_limit(code, headers, raw):
+            # GitHub does not accept the sign-in that Git keeps.  Read without it, and do not offer this
+            # token again: repeated refusals could make GitHub shut out the person for a while.
+            self.refused = self._digest(token)
+            self.unsigned_why, self.sign_trouble = ("GitHub refused the sign-in that Git keeps for it (the token may have expired). "
+                                                    "The panel reads without it until Git keeps another token."), True
+            return self._get(path, now, None)
         counted = self._note_rate(headers, now)
+        if code in ("200", "304"):
+            self.signed = bool(token)
         if code == "304" and cached is not None:
             self.refusals = 0
             return cached
@@ -1682,6 +1796,9 @@ class GitHub:
             return data
         if code in ("403", "429") and self._refused(code, headers, raw, counted, now):
             raise RuntimeError(self.wait_text())
+        if code == "404" and token:
+            raise RuntimeError("GitHub does not show this repository to the sign-in that Git keeps (the token may not "
+                               "reach it). Pull requests and rebuild results cannot be shown.")
         if code == "404":
             raise RuntimeError("GitHub does not show this repository without a sign-in (it may be private). "
                                "Pull requests and rebuild results cannot be shown.")
@@ -1715,24 +1832,26 @@ class GitHub:
                     raise RuntimeError(self.wait_text())
                 real = time.time()
                 at = lambda: now + (time.time() - real)             # the present moment, by the caller's clock
+                token = self._token(now)                            # asked of Git for this look, and forgotten after it
                 prs = None
                 if not runs_only:
                     prs = [{"number": p.get("number"), "title": p.get("title"), "url": self._link(p.get("html_url")),
                             "head": (p.get("head") or {}).get("ref"), "base": (p.get("base") or {}).get("ref"),
                             "author": (p.get("user") or {}).get("login"), "draft": bool(p.get("draft"))}
-                           for p in self._get("/repos/%s/pulls?state=open&per_page=30" % full, at()) or []]
+                           for p in self._get("/repos/%s/pulls?state=open&per_page=30" % full, at(), token) or []]
                 runs = [{"branch": w.get("head_branch"), "sha": w.get("head_sha"),
                          "status": w.get("status"), "conclusion": w.get("conclusion"),
                          "url": self._link(w.get("html_url")), "created": w.get("created_at"),
                          "started": w.get("run_started_at") or w.get("created_at"),
                          "updated": w.get("updated_at"),
                          "name": w.get("name"), "event": w.get("event")}
-                        for w in (self._get("/repos/%s/actions/runs?per_page=25" % full, at()) or {}).get("workflow_runs") or []]
+                        for w in (self._get("/repos/%s/actions/runs?per_page=25" % full, at(), token) or {}).get("workflow_runs") or []]
                 if prs is not None:
                     d["prs"], d["seen"] = prs, now
                 d["runs"], d["runs_seen"] = runs, now
             except (RuntimeError, ValueError) as e:
                 d["error"] = str(e)
+            token = None
             self.data = d
             return d
 
@@ -1805,9 +1924,14 @@ class GitHub:
         d["count"] = {"left": c[0], "of": c[1], "until": c[2]} if c else None
         d["note"] = None
         if c and c[0] < GH_RESERVE and now >= self.wait_until and not d.get("error"):
-            d["note"] = ("Only %d of this hour's %s readings of GitHub's public information are left at this internet "
-                         "address. Until %s the panel looks there only when you press Get latest or Send to GitHub."
-                         % (c[0], c[1], hhmm(c[2])))
+            d["note"] = ("Only %d of this hour's %s readings of GitHub's public information are left%s. "
+                         "Until %s the panel looks there only when you press Get latest or Send to GitHub."
+                         % (c[0], c[1], "" if self.signed else " at this internet address", hhmm(c[2])))
+        # Signed with the token that Git keeps, or not, and why not.
+        d["signed"] = bool(self.signed)
+        d["unsigned_why"] = None if self.signed else self.unsigned_why
+        d["sign_note"] = self.unsigned_why if (self.sign_trouble and not self.signed) else None
+        d["idle"] = GH_IDLE_AMPLE if self.ample(now) else GH_IDLE
         branch = st.get("branch")
         d["pr"] = next((p for p in d["prs"] if p["head"] == branch), None)
         d["compare_url"] = None
@@ -1881,6 +2005,9 @@ class App:
         self._prs_known = None                  # the pull requests that were open at that look
         self._pr_opened = {}                    # pull requests opened since the look before: number -> when it was seen
         self._gh_followed = set()               # changes whose rebuild has been followed, or looked for, once
+        self._gh_second = 0                     # when to look once more after a return from GitHub's pages
+        self._gh_why = None                     # why the look that is due is made, for the report
+        self._looks = collections.deque(maxlen=40)      # the looks: when, why, at what, with what result
         self._page_shown = 0                    # when a page that is shown last asked for the state
         self._page_back = 0                     # the person has just come back to the page (2: from GitHub's pages)
         self._files_cache = (0, None)
@@ -2080,7 +2207,7 @@ class App:
             return
         with self.github.lock:
             runs = list(self.github.data.get("runs") or [])
-        times = watch_times(GitHub.expected_seconds(runs, branch))
+        times = watch_times(GitHub.expected_seconds(runs, branch), ample=self.github.ample(now))
         since = now if since is None else min(since, now)
         ahead = next((t for t in times if t > now - since), None)
         if ahead is None:
@@ -2093,50 +2220,68 @@ class App:
 
     def _gh_due(self, now):
         """The look that is due now: "full" (the pull requests and the rebuilds: two readings),
-        "runs" (the rebuilds alone: one reading), or None."""
+        "runs" (the rebuilds alone: one reading), or None.  self._gh_why says why, for the report."""
         gh = self.github
         shown = now - self._page_shown < 20
         back, self._page_back = self._page_back, 0
         w = self._gh_watch
         ask = self._gh_ask
+        ample = gh.ample(now)                               # a signed-in person's allowance: look more often
+
+        def due(kind, why):
+            self._gh_why = why
+            return kind
+
         if now < gh.wait_until:                             # GitHub has named a time: not before then
             return None
         if gh.wait_due:                                     # that time has come
             if not (shown or w or ask == "start"):
                 return None                                 # nobody is there to see it: when the page is shown again
             gh.wait_due, self._gh_ask = False, None
-            return "full"
+            return due("full", "GitHub's time has come")
         if ask == "start":
             self._gh_ask = None
-            return "full"
+            return due("full", "the panel started")
         if ask == "asked":
             self._gh_ask = None
             # Not twice within seconds, unless Get latest has just brought something new from GitHub.
-            if now - self._gh_full >= GH_AGAIN or (self._gh_sig is not None and self._remote_sig() != self._gh_sig):
-                return "full"
+            if (now - self._gh_full >= (GH_AGAIN_AMPLE if ample else GH_AGAIN)
+                    or (self._gh_sig is not None and self._remote_sig() != self._gh_sig)):
+                return due("full", "Get latest")
+        if self._gh_second and now >= self._gh_second:
+            self._gh_second = 0
+            if ample:
+                return due("full", "once more after the return from GitHub's page")
         if w and now >= w["next"]:
             read = gh.data.get("runs_seen") or 0
             if 0 <= now - read < 8 and not gh.data.get("error"):
                 self._gh_watched(gh.data, now)              # the rebuilds were read seconds ago, by another look: that will do
             else:
-                return "runs" if (gh.data.get("seen") and not gh.data.get("error")) else "full"
+                return due("runs" if (gh.data.get("seen") and not gh.data.get("error")) else "full",
+                           "following the rebuild of " + w["sha"][:7])
         if gh.sparing(now):                                 # few readings left: only what the person asks for
             return None
-        if ask == "changed" and shown and now - self._gh_full >= GH_BACK:
-            return "full"
+        if ask == "changed" and shown and now - self._gh_full >= (GH_BACK_AMPLE if ample else GH_BACK):
+            return due("full", "Git showed a change on GitHub")
         if back:
             # Back from GitHub's own pages, where a pull request may just have been opened or merged:
             # that is worth a look almost at once.  Back from anywhere else: not within a minute.
-            least = GH_AGAIN if back == 2 else GH_BACK if gh.comfortable(now) else GH_BACK_LOW
+            least = GH_BACK_AMPLE if ample else GH_AGAIN if back == 2 else GH_BACK if gh.comfortable(now) else GH_BACK_LOW
             if now - self._gh_full >= least:
-                return "full"
+                if back == 2 and ample:
+                    self._gh_second = now + GH_SECOND       # GitHub may not show at once what was just done there
+                return due("full", "back from GitHub's page" if back == 2 else "back on the page")
         if shown:
-            every = GH_RETRY[min(gh.misses, len(GH_RETRY)) - 1] if gh.misses else GH_IDLE
+            if gh.misses:
+                every, why = GH_RETRY[min(gh.misses, len(GH_RETRY)) - 1], "tried again"
+            else:
+                every, why = (GH_IDLE_AMPLE if ample else GH_IDLE), "of its own accord"
             if now - self._gh_full >= every:
-                return "full"
+                return due("full", why)
         return None
 
     def _gh_look(self, why, now):
+        reason, self._gh_why = self._gh_why, None
         d = self.github.refresh(runs_only=(why == "runs"), now=now)
         if why != "runs":
             self._gh_full = now
@@ -2150,17 +2295,25 @@ class App:
                 if self._prs_known is not None:
                     opened.update({k: now for k in numbers - self._prs_known})
                 self._prs_known, self._pr_opened = numbers, opened
-        self._gh_watched(d, now)
+        saw = self._gh_watched(d, now)
+        self._looks.append((now, "rebuilds" if why == "runs" else "pull requests and rebuilds", reason or "",
+                            (d.get("error") or "")[:90] or saw or "ok"))
         return d
 
     def _gh_watched(self, d, now):
         """After a look: has the rebuild that is being followed ended?  If not, when to ask next."""
         w, gh = self._gh_watch, self.github
         if not w:
-            return
+            return None
         el = now - w["since"]
         seen = not d.get("error")
         found = GitHub._rebuilds(d["runs"], w["sha"]) if seen else None
+        if not seen:
+            saw = "could not look"
+        elif w.get("merged") and not (found and found[4] is not None):
+            saw = "%s: its rebuild as merged is not on GitHub's list yet" % w["sha"][:7]
+        else:
+            saw = "%s: %s" % (w["sha"][:7], found[0]) if found else "%s: not on GitHub's list yet" % w["sha"][:7]
         # Is the rebuild that is awaited on GitHub's list?  (For a pull request just opened: the one "as merged".)
         listed = bool(found) and (found[4] is not None or not w.get("merged"))
         ahead = next((t for t in w["times"] if t > el + 3), None)
@@ -2175,6 +2328,7 @@ class App:
             w["next"] = w["since"] + ahead
         elif self._gh_watch is w:                           # (a newer Send may have replaced it meanwhile)
             self._gh_watch = None
+        return saw + ("" if not over else "; no longer followed")
 
     def _follow_if_running(self, view, branch, remote_sha, now):
         """The page shows a rebuild as running that is not being followed: it was sent from elsewhere,
@@ -2576,12 +2730,19 @@ class App:
         clock_ = lambda t: time.strftime("%H:%M:%S", time.localtime(t))
         c = hub.left(t_)
         lines.append("GitHub's public information: this panel asked %d time(s) in the last hour, %d since it started; "
-                     "GitHub's count for this internet address: %s; pull requests and rebuilds last read: %s%s%s"
+                     "GitHub's count for %s: %s; pull requests and rebuilds last read: %s%s%s"
                      % (sum(1 for a in list(hub.asked) if a > t_ - 3600), hub.asks,
+                        "the signed-in person" if hub.signed else "this internet address",
                         "%d of %s left until %s" % (c[0], c[1], clock_(c[2])) if c else "not known",
                         clock_(gh["seen"]) if gh.get("seen") else "never",
                         "; GitHub answers again at %s" % clock_(hub.wait_until) if t_ < hub.wait_until else "",
                         "; following the rebuild of %s" % followed["sha"][:7] if followed else ""))
+        lines.append("Signed with the token that Git keeps: %s" % ("yes" if hub.signed else "no. %s" % (hub.unsigned_why or "Not read yet.")))
+        if self._looks:
+            lines.append("Looks at GitHub's pull requests and rebuilds (oldest first):")
+            lines.extend("- %s  %s  (%s)  %s" % (clock_(at), what, why, result) for at, what, why, result in list(self._looks))
+            lines.append("Readings, as GitHub answered them: " + "; ".join(
+                "%s %s %s%s" % (clock_(at), what, code, " signed" if signed else "") for at, what, code, signed in list(hub.readings)[-30:]))
         ls = self.lean.status()
         lines += ["", "Lean: %s %s" % (ls["status"], ls["detail"])]
         if ls["stderr"]:

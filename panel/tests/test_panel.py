@@ -692,6 +692,10 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("? input.value.trim() :", self.js)
         self.assertIn("branch: pick.name", self.js)
 
+    def test_version_0_9_2_has_its_places(self):
+        for word in ('gh.signed ? ", signed in" : ""', '"ghSign"', "gh.unsigned_why", "gh.idle"):
+            self.assertIn(word, self.js)
+
     def test_version_0_9_1_has_its_places(self):
         self.assertIn('id="ghRead"', self.html)
         for word in ('q.push("shown=1")', 'q.push("back=" + S.back)', 'window.addEventListener("focus", cameBack)', "S.wentOut = true",
@@ -1103,23 +1107,40 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
     reset_in = 1800         # ... and in how many seconds its hour is over
     began = None            # when the rebuild began (seconds since 1970), for one that is to be recent
     no_pulls = False        # no pull request is open
+    auth = []               # the sign-in that came with each request (None: none)
+    good = None             # the token that this GitHub accepts
+    signed_left = 5000      # its count for the signed-in person
 
     @classmethod
     def fresh(cls):
         cls.mode, cls.pull, cls.left, cls.reset_in, cls.began, cls.no_pulls = "normal", None, None, 1800, None, False
+        cls.good, cls.signed_left = None, 5000
         del cls.paths[:]
+        del cls.auth[:]
 
     def do_GET(self):
         FakeGitHub.hits += 1
         FakeGitHub.paths.append(self.path)
-        if FakeGitHub.mode == "private":
+        sign_in = self.headers.get("Authorization")
+        FakeGitHub.auth.append(sign_in)
+        if sign_in is not None and sign_in != "Bearer %s" % FakeGitHub.good:
+            return self.reply(401, {"message": "Bad credentials"})
+        if FakeGitHub.mode == "private" and sign_in is None:
             return self.reply(404, {"message": "Not Found"})
         if FakeGitHub.mode == "limited":
             return self.reply(403, {"message": "API rate limit exceeded"}, {"X-RateLimit-Remaining": "0"})
         if FakeGitHub.mode == "pause":
             return self.reply(429, {"message": "You have exceeded a secondary rate limit."}, {"Retry-After": "90"})
         count = {}
-        if FakeGitHub.left is not None:
+        if sign_in is not None:
+            # A signed reading is counted for the person: 5,000 an hour.
+            reset = str(int(time.time()) + 3600)
+            if FakeGitHub.signed_left <= 0:
+                return self.reply(403, {"message": "API rate limit exceeded for user ID 1."},
+                                  {"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset})
+            FakeGitHub.signed_left -= 1
+            count = {"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": str(FakeGitHub.signed_left), "X-RateLimit-Reset": reset}
+        elif FakeGitHub.left is not None:
             # As GitHub does it: every answer carries the count, and at nought it refuses until the hour is over.
             reset = str(int(time.time()) + FakeGitHub.reset_in)
             if FakeGitHub.left <= 0:
@@ -1203,6 +1224,37 @@ class GitHubCase(unittest.TestCase):
     def view(self):
         self.app.github.refresh()
         return self.app.state()["github"]
+
+    # The tests of how often GitHub is read move the panel's clock by hand: step(t) is what its
+    # thread does t seconds after the start of the test.
+    t0 = 0
+
+    def step(self, after, shown=False, back=False):
+        now = self.t0 + after
+        if shown or back:
+            self.app.page_seen(shown, back, now=now)
+        why = self.app._gh_due(now)
+        if why:
+            self.app._gh_look(why, now)
+        return why
+
+    def asked(self):
+        """What was asked of GitHub since the last call: P for the pull requests, R for the rebuilds."""
+        got = "".join("P" if "/pulls" in p else "R" if "/actions/runs" in p else "?" for p in FakeGitHub.paths)
+        del FakeGitHub.paths[:]
+        return got
+
+    def send_more(self, at=None):
+        """Record one more change and send it.  Returns when it was sent, and the answer to Send.
+        With `at`, the sending is set to that moment of the test's clock."""
+        self.sb.write("notes.md", self.sb.read("notes.md") + "more\n")
+        self.assertTrue(self.app.do_action({"name": "record", "paths": ["notes.md"], "message": "More"})["ok"])
+        r = self.app.do_action({"name": "send"})
+        self.assertTrue(r["ok"], r)
+        w = self.app._gh_watch
+        if at is not None:
+            w["since"], w["next"] = self.t0 + at, self.t0 + at + w["times"][0]
+        return w["since"] - self.t0, r
 
 
 @unittest.skipUnless(shutil.which("curl"), "curl is not installed")
@@ -1331,33 +1383,6 @@ class ReadingTests(GitHubCase):
         super().setUp()
         self.app._gh_watch = None           # the Send that prepared the project is over and done with
         self.t0 = time.time()
-
-    def step(self, after, shown=False, back=False):
-        now = self.t0 + after
-        if shown or back:
-            self.app.page_seen(shown, back, now=now)
-        why = self.app._gh_due(now)
-        if why:
-            self.app._gh_look(why, now)
-        return why
-
-    def asked(self):
-        """What was asked of GitHub since the last call: P for the pull requests, R for the rebuilds."""
-        got = "".join("P" if "/pulls" in p else "R" if "/actions/runs" in p else "?" for p in FakeGitHub.paths)
-        del FakeGitHub.paths[:]
-        return got
-
-    def send_more(self, at=None):
-        """Record one more change and send it.  Returns when it was sent, and the answer to Send.
-        With `at`, the sending is set to that moment of the test's clock."""
-        self.sb.write("notes.md", self.sb.read("notes.md") + "more\n")
-        self.assertTrue(self.app.do_action({"name": "record", "paths": ["notes.md"], "message": "More"})["ok"])
-        r = self.app.do_action({"name": "send"})
-        self.assertTrue(r["ok"], r)
-        w = self.app._gh_watch
-        if at is not None:
-            w["since"], w["next"] = self.t0 + at, self.t0 + at + w["times"][0]
-        return w["since"] - self.t0, r
 
     def test_when_to_ask_about_a_rebuild(self):
         blind = panel.watch_times()
@@ -1724,6 +1749,265 @@ class ReadingTests(GitHubCase):
         self.assertIn("this panel asked 2 time(s) in the last hour, 2 since it started", rep)
         self.assertIn("GitHub's count for this internet address: 38 of 60 left until", rep)
         self.assertIn("pull requests and rebuilds last read: " + time.strftime("%H:%M:%S", time.localtime(self.t0)), rep)
+
+
+@unittest.skipUnless(shutil.which("curl"), "curl is not installed")
+class SignedTests(GitHubCase):
+    """Readings signed with the GitHub token that Git keeps (version 0.9.2).  Signed, a reading is
+    counted for the person, 5,000 an hour, and not for the internet address, 60 an hour for everyone
+    there.  The token of these tests is made up, and Git keeps it in a file of the test."""
+
+    TOKEN = "ghp_" + "panelTest0123456789abcdefghijklmnopqr"[:36]
+
+    def setUp(self):
+        super().setUp()
+        self.app._gh_watch = None
+        self.t0 = time.time()
+        # The empty first entry makes Git forget every helper that this computer has, so that no
+        # test can ever ask a keychain for a real token.
+        self.creds = os.path.join(self.sb.tmp, "git-credentials")
+        sh(["git", "config", "--add", "credential.helper", ""], self.sb.work)
+        sh(["git", "config", "--add", "credential.helper", "store --file=" + self.creds], self.sb.work)
+        self.keep(self.TOKEN)
+        FakeGitHub.good = self.TOKEN
+        self.app.github.may_sign = lambda: True             # (the stand-in is not api.github.com)
+        self.ran = []
+        real = panel.run
+        def spy(argv, *a, **kw):
+            self.ran.append(" ".join(argv) + " | " + str(kw.get("shown")))
+            return real(argv, *a, **kw)
+        panel.run = spy
+        self.addCleanup(setattr, panel, "run", real)
+
+    def keep(self, token):
+        """What Git keeps as the sign-in for github.com."""
+        with open(self.creds, "w") as f:
+            f.write("https://someone:%s@github.com\n" % token if token else "")
+
+    def test_the_token_goes_to_github_and_nowhere_else(self):
+        self.assertEqual((self.step(0, shown=True), self.asked()), ("full", "PR"))
+        self.assertEqual(FakeGitHub.auth, ["Bearer " + self.TOKEN] * 2)
+        v = self.app.state()["github"]
+        self.assertEqual((v["signed"], v["unsigned_why"], v["sign_note"], v["error"]), (True, None, None, None))
+        self.assertEqual((v["count"]["of"], v["count"]["left"], v["idle"]), (5000, 4998, panel.GH_IDLE_AMPLE))
+        self.send_more()
+        self.app.do_action({"name": "get"})
+        self.step(60, shown=True)
+        # Git was asked for it, and curl was given it, but not on their command lines;
+        asked_git = [r for r in self.ran if "credential fill" in r]
+        curls = [r for r in self.ran if r.startswith("curl ")]
+        self.assertTrue(asked_git and len(curls) >= 3 and all(" -K - " in c for c in curls), self.ran)
+        # and it is in nothing that the panel shows, reports or keeps.
+        told = json.dumps(self.app.state()) + self.app.report() + repr(self.ran) + repr(list(self.app.errors)) + repr(self.app.github.data)
+        told += repr(vars(self.app.github)) + repr(list(self.app._looks))
+        for part in (self.TOKEN, self.TOKEN[4:24], self.TOKEN[-16:]):
+            self.assertNotIn(part, told)
+        holding = []
+        for folder in (self.sb.tmp, PANEL_DIR):
+            for base, _, names in os.walk(folder):
+                for name in names:
+                    with open(os.path.join(base, name), "rb") as f:
+                        if self.TOKEN.encode() in f.read():
+                            holding.append(os.path.join(base, name))
+        self.assertEqual(holding, [self.creds])
+        # curl's answers were in a folder of their own, which is gone; the panel's notes of where it runs do not hold it.
+        tmp = tempfile.gettempdir()
+        mine = [os.path.join(tmp, d) for d in os.listdir(tmp) if d.startswith("lean-panel-")]
+        self.assertEqual([d for d in mine if os.path.isdir(d)], [])
+        for path in mine:
+            with open(path, "rb") as f:
+                self.assertNotIn(self.TOKEN.encode(), f.read(), path)
+        rep = self.app.report()
+        self.assertIn("Signed with the token that Git keeps: yes", rep)
+        self.assertIn("pull requests and rebuilds  (the panel started)  ok", rep)
+        self.assertIn("pull requests 200 signed", rep)
+
+    def test_only_github_itself_is_given_the_token(self):
+        gh = panel.GitHub(self.app)
+        for api, ok in (("https://api.github.com", True), ("https://api.github.com:443", True), ("https://API.github.com", True),
+                        ("http://api.github.com", False), ("https://api.github.com:8443", False),
+                        ("https://api.github.com.example.org", False), ("https://example.org/api.github.com", False),
+                        ("https://api.github.com@example.org", False), ("https://github.com", False),
+                        ("http://127.0.0.1:8000", False), ("https://localhost", False), ("", False)):
+            gh.api = api
+            self.assertEqual(gh.may_sign(), ok, api)
+        # A panel that reads from elsewhere (as every other test here does) never asks Git for the token.
+        del self.app.github.may_sign
+        self.assertEqual((self.step(0, shown=True), self.asked()), ("full", "PR"))
+        self.assertEqual(FakeGitHub.auth, [None, None])
+        self.assertEqual([r for r in self.ran if "credential" in r], [])
+        v = self.app.state()["github"]
+        self.assertEqual((v["signed"], v["unsigned_why"]), (False, "This panel does not read from api.github.com."))
+
+    def test_git_is_asked_as_git_asks_itself(self):
+        # Git keeps the tokens of two people.  Which one is the project's depends on its address.
+        other = "ghp_" + "secondPerson0123456789abcdefghijklmnopq"[:36]
+        with open(self.creds, "w") as f:
+            f.write("https://someone:%s@github.com\nhttps://larry-s:%s@github.com\n" % (self.TOKEN, other))
+        put = []
+        spy = panel.run
+        def listen(argv, *a, **kw):
+            if "credential" in argv:
+                put.append((kw.get("stdin") or b"").decode())
+            return spy(argv, *a, **kw)
+        panel.run = listen
+        self.addCleanup(setattr, panel, "run", spy)
+        gh, now = self.app.github, time.time()
+        self.assertEqual(gh._token(now), self.TOKEN)                 # the address names nobody: Git's first
+        self.assertEqual(put[-1], "protocol=https\nhost=github.com\npath=o/r.git\n\n")
+        self.app.git.remote_url = lambda: "https://larry-s@github.com/o/r.git"
+        self.assertEqual(gh._token(now), other)                      # the address names a person: that person's
+        self.assertEqual(put[-1], "protocol=https\nhost=github.com\nusername=larry-s\npath=o/r.git\n\n")
+        # A token or a password written into the address is not passed on as a name.
+        for url in ("https://%s@github.com/o/r.git" % self.TOKEN, "https://larry-s:%s@github.com/o/r.git" % self.TOKEN,
+                    "https://a%0Ab@github.com/o/r.git", "git@github.com:o/r.git", "https://larry-s@example.org/github.com/o/r.git"):
+            self.app.git.remote_url = lambda url=url: url
+            gh._token(now)
+            self.assertNotIn("username=", put[-1], url)
+            self.assertNotIn(self.TOKEN, put[-1], url)
+
+    def test_a_message_from_curl_cannot_carry_the_token(self):
+        # curl does not repeat what it is given.  Were it ever to (a setting of the person's own, say),
+        # the token would still not get into the panel's message, its page or its report.
+        real = panel.run
+        def loud(argv, *a, **kw):
+            if argv[0] == "curl":
+                given = (kw.get("stdin") or b"").decode().strip()
+                return {"argv": argv, "shown": "curl", "code": 7, "out": "", "timed_out": False, "seconds": 0.1,
+                        "err": "curl: (7) Failed to connect\n> " + given}
+            return real(argv, *a, **kw)
+        panel.run = loud
+        self.addCleanup(setattr, panel, "run", real)
+        self.step(0, shown=True)
+        v = self.app.state()["github"]
+        self.assertIn("Could not reach GitHub's public information", v["error"])
+        self.assertIn("Bearer (the token)", v["error"])
+        told = json.dumps(self.app.state()) + self.app.report() + repr(list(self.app.errors)) + repr(list(self.app._looks))
+        self.assertNotIn(self.TOKEN, told)
+        self.assertNotIn(self.TOKEN[4:24], told)
+
+    def test_without_a_token_the_readings_go_unsigned(self):
+        self.keep(None)
+        FakeGitHub.left = 60
+        self.assertEqual((self.step(0, shown=True), self.asked()), ("full", "PR"))
+        self.assertEqual(FakeGitHub.auth, [None, None])
+        v = self.app.state()["github"]
+        self.assertEqual((v["signed"], v["unsigned_why"], v["sign_note"]), (False, "Git keeps no GitHub token on this Mac.", None))
+        self.assertEqual((v["count"]["of"], v["idle"], v["pr"]["number"]), (60, panel.GH_IDLE, 7))
+        self.assertIn("Signed with the token that Git keeps: no. Git keeps no GitHub token on this Mac.", self.app.report())
+        self.assertIsNone(self.step(300, shown=True))                       # and it reads as sparingly as before
+        self.keep(self.TOKEN)                                               # the token arrives (the first Send, say)
+        del FakeGitHub.auth[:]
+        self.assertEqual(self.step(601, shown=True), "full")
+        self.assertEqual(FakeGitHub.auth, ["Bearer " + self.TOKEN] * 2)
+        self.assertTrue(self.app.state()["github"]["signed"])
+        self.keep("not a token: it has spaces")
+        del FakeGitHub.auth[:]
+        self.assertEqual(self.step(800, shown=True), "full")
+        self.assertEqual(FakeGitHub.auth, [None, None])
+        v = self.app.state()["github"]
+        self.assertIn("does not look like a token", v["unsigned_why"])
+        self.assertEqual(v["sign_note"], v["unsigned_why"])                 # that one the person should see
+
+    def test_a_sign_in_that_github_refuses(self):
+        self.keep("ghp_" + "x" * 36)                                        # an expired token, say
+        self.assertEqual((self.step(0, shown=True), self.asked()), ("full", "PPR"))
+        self.assertEqual(FakeGitHub.auth, ["Bearer ghp_" + "x" * 36, None, None])       # offered once, then read without
+        v = self.app.state()["github"]
+        self.assertEqual((v["signed"], v["error"], v["pr"]["number"]), (False, None, 7))
+        self.assertEqual(v["sign_note"], "GitHub refused the sign-in that Git keeps for it (the token may have expired). "
+                                         "The panel reads without it until Git keeps another token.")
+        # The refused token is not offered again, however long the panel runs: GitHub shuts out for a
+        # while whoever keeps coming with a wrong sign-in.
+        del FakeGitHub.auth[:]
+        for t in (700, 1400, 5000):
+            self.assertEqual(self.step(t, shown=True), "full")
+        self.assertEqual(FakeGitHub.auth, [None] * 6)
+        self.assertNotIn("x" * 12, repr(vars(self.app.github)) + self.app.report() + json.dumps(self.app.state()))
+        self.keep(self.TOKEN)                                               # a new token is stored
+        del FakeGitHub.auth[:]
+        self.assertEqual(self.step(5700, shown=True), "full")
+        self.assertEqual(FakeGitHub.auth, ["Bearer " + self.TOKEN] * 2)
+        v = self.app.state()["github"]
+        self.assertEqual((v["signed"], v["sign_note"], v["unsigned_why"]), (True, None, None))
+
+    def test_githubs_limit_is_not_taken_for_a_refused_sign_in(self):
+        FakeGitHub.signed_left = 1
+        self.assertEqual((self.step(0, shown=True), self.asked()), ("full", "PR"))      # the second question is refused
+        gh = self.app.github
+        self.assertEqual(gh.sign_off_until, 0)
+        self.assertIn("5000 times an hour for one signed-in person. This hour's readings are used up.", gh.data["error"])
+        self.assertAlmostEqual(gh.wait_until - self.t0, 3602, delta=2)
+        self.assertEqual(FakeGitHub.auth, ["Bearer " + self.TOKEN] * 2)     # and nothing was tried without the sign-in
+
+    def test_with_a_sign_in_the_panel_looks_more_often(self):
+        self.assertEqual(self.step(0, shown=True), "full")
+        self.assertTrue(self.app.github.ample(self.t0 + 1))
+        self.assertIsNone(self.step(100, shown=True))
+        self.assertEqual(self.step(121, shown=True), "full")                # every two minutes, not every ten
+        self.assertIsNone(self.step(126, shown=True, back=True))
+        self.assertEqual(self.step(132, shown=True, back=True), "full")     # back on the page: after ten seconds
+        self.assertEqual(self.step(145, shown=True, back=2), "full")        # back from GitHub's own page:
+        self.assertIsNone(self.step(160, shown=True))
+        self.assertEqual(self.step(176), "full")                            # once more half a minute later
+        self.assertIn("(once more after the return from GitHub's page)", self.app.report())
+        self.app.do_action({"name": "get"})
+        self.assertIsNone(self.step(179))
+        self.app.do_action({"name": "get"})
+        self.assertEqual(self.step(182), "full")
+        self.asked()
+        sent, _ = self.send_more(at=300)
+        self.assertEqual(self.app._gh_watch["times"][:4] + self.app._gh_watch["times"][17:20], [10, 20, 30, 40, 180, 210, 240])
+        FakeGitHub.sha, FakeGitHub.mode = sh(["git", "rev-parse", "HEAD"], self.sb.work).strip(), "running"
+        looks = [t for t in (k * 0.7 for k in range(1, 60)) if self.step(sent + t) == "runs"]
+        self.assertEqual([round(t / 10) for t in looks], [1, 2, 3, 4])      # every ten seconds while it runs
+        FakeGitHub.mode = "normal"
+        self.assertEqual(self.step(sent + 51), "runs")
+        self.assertIsNone(self.app._gh_watch)
+        self.assertEqual(self.asked(), "RRRRR")
+        self.assertIn("following the rebuild of", self.app.report())
+        # With the allowance nearly spent, sparing again.
+        FakeGitHub.signed_left = 150
+        self.assertEqual(self.step(600, shown=True), "full")
+        self.assertFalse(self.app.github.ample(self.t0 + 601))
+        self.assertIsNone(self.step(800, shown=True))
+        self.assertEqual(self.app.state()["github"]["idle"], panel.GH_IDLE)
+
+    def test_git_that_does_not_answer(self):
+        real = panel.run
+        def slow(argv, *a, **kw):
+            if "credential" in argv:
+                self.ran.append("git credential fill (no answer)")
+                return {"argv": argv, "shown": "git credential fill", "code": -9, "out": "", "err": "", "timed_out": True, "seconds": 10.0}
+            return real(argv, *a, **kw)
+        panel.run = slow
+        self.assertEqual((self.step(0, shown=True), self.asked()), ("full", "PR"))
+        self.assertEqual(FakeGitHub.auth, [None, None])
+        v = self.app.state()["github"]
+        self.assertEqual((v["signed"], v["error"]), (False, None))
+        self.assertIn("Git did not answer when the panel asked it for the GitHub token.", v["sign_note"])
+        self.assertEqual(self.step(700, shown=True), "full")
+        self.assertEqual(len([r for r in self.ran if "credential" in r]), 1)            # not asked again for a quarter of an hour
+        self.assertEqual(self.step(1400, shown=True), "full")
+        self.assertEqual(len([r for r in self.ran if "credential" in r]), 2)
+
+    def test_a_private_repository_is_shown_to_the_sign_in(self):
+        FakeGitHub.mode = "private"
+        self.assertEqual((self.step(0, shown=True), self.asked()), ("full", "PR"))
+        v = self.app.state()["github"]
+        self.assertEqual((v["signed"], v["error"], v["pr"]["number"], v["rebuild"]["state"]), (True, None, 7, "passed"))
+        self.keep(None)
+        self.assertEqual(self.step(200, shown=True), "full")
+        self.assertIn("GitHub does not show this repository without a sign-in", self.app.github.data["error"])
+
+
+class RunTests(unittest.TestCase):
+    def test_a_program_is_given_its_standard_input_and_no_record_holds_it(self):
+        r = panel.run([sys.executable, "-c", "import sys; print(sys.stdin.read().upper())"], tempfile.gettempdir(), stdin=b"quiet words")
+        self.assertEqual((r["code"], r["out"].strip()), (0, "QUIET WORDS"))
+        self.assertNotIn("quiet", (repr(r["argv"]) + r["shown"]).lower())
+        r = panel.run([sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"], tempfile.gettempdir())
+        self.assertEqual(r["out"].strip(), "0")
 
 
 class WebTests(unittest.TestCase):

@@ -822,11 +822,17 @@
     const st = S.st, gh = (st && st.github) || {}, n = $("ghRead");
     let text = "", title = "";
     if (gh.repo && gh.seen) {
-      text = "Pull requests and rebuilds: read " + ago(gh.seen, st.now) + ".";
-      title = "The panel reads them when it starts, after Get latest, when you come back to this page, and every ten minutes while the page is shown. "
-            + "After Send to GitHub it follows the rebuild until it has ended.";
+      // "signed in": the reading was signed with the GitHub token that Git keeps, so GitHub counts it
+      // for the person and not for the internet address.
+      text = "Pull requests and rebuilds: read " + ago(gh.seen, st.now) + (gh.signed ? ", signed in" : "") + ".";
+      const every = gh.idle && gh.idle < 600 ? "two minutes" : "ten minutes";
+      title = "The panel reads them when it starts, after Get latest, when you come back to this page, and every " + every
+            + " while the page is shown. After Send to GitHub it follows the rebuild until it has ended.";
       const c = gh.count;
-      if (c) title += " GitHub allows " + c.of + " readings an hour from one internet address; " + c.left + " are left until " + clock(c.until + 59) + ".";
+      if (c) title += (gh.signed ? " Signed in with the token that Git keeps, you are allowed " + c.of + " readings an hour; "
+                                 : " GitHub allows " + c.of + " readings an hour from one internet address; ")
+                    + c.left + " are left until " + clock(c.until + 59) + ".";
+      if (!gh.signed && gh.unsigned_why) title += " The readings are not signed: " + gh.unsigned_why;
     }
     if (n.textContent !== text) n.textContent = text;
     if (n.title !== title) n.title = title;
@@ -842,6 +848,7 @@
     if (gh.repo) box.appendChild(el("div", { class: "line" }, extLink(gh.repo, gh.url)));
     if (gh.error) box.appendChild(el("div", { class: "line small muted", id: "ghError", text: gh.error }));
     if (gh.note) box.appendChild(el("div", { class: "line small muted", id: "ghNote", text: gh.note }));
+    if (gh.sign_note) box.appendChild(el("div", { class: "line small muted", id: "ghSign", text: gh.sign_note }));
     if (gh.pr) box.appendChild(el("div", { class: "line" }, "Pull request: ", extLink("#" + gh.pr.number + " " + gh.pr.title, gh.pr.url)));
     else if (gh.compare_url && g.on_github && !g.on_default) {
       box.appendChild(el("div", { class: "line" }, gh.unseen ? "Whether this branch has a pull request was not seen. " : "No pull request for this branch yet. ", extLink("Open one on GitHub", gh.compare_url)));

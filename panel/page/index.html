@@ -38,7 +38,12 @@
       <div id="results"></div>
     </section>
     <section>
-      <h2>Files</h2>
+      <div class="headrow">
+        <h2>Files</h2>
+        <span class="spacer"></span>
+        <button type="button" id="newFileBtn" title="Makes a new, empty file in the project and opens it.&#10;For a Lean file the panel offers to add the line that imports it.">New file …</button>
+        <button type="button" id="logBtn" title="Opens your own log file for today, and makes it first if it is not there:&#10;in the folder log, named by today's date and your first name.">Today's log</button>
+      </div>
       <div id="files"></div>
     </section>
     <section>
@@ -72,6 +77,10 @@
         <button type="button" id="copyLineBtn" title="Copies this line with the lines around it, what Lean knows before and after it,&#10;and Lean's messages about it, for pasting into a chat with Claude">Copy this line for Claude</button>
       </div>
       <div id="goals"></div>
+    </section>
+    <section id="aboutBox" hidden>
+      <h2 id="aboutTitle">At the cursor</h2>
+      <div id="about"></div>
     </section>
     <section id="msgBox">
       <h2 id="msgTitle">Lean's messages</h2>

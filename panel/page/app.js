@@ -77,6 +77,7 @@
     rebuildWait: null, rebuildHead: null, leanWait: null, fetching: false, fetchSeen: undefined, marks: {}, busyName: null,
     titleNote: "", seenFor: 0, notify: false, sampleDue: false, loads: 0, chipsSig: null, bannerSig: null,
     sound: false, lastSound: null, githubSig: null,
+    about: null, aboutTimer: null, aboutWait: null, aboutBusy: false, aboutAgain: false, aboutLive: false,      // Lean's word about the place at the cursor
     long: 5,          // seconds; a wait shorter than this ends without pulse, mark or notification
   };
 
@@ -764,7 +765,7 @@
     sum.textContent = res.length ? plural(res.length, "result") + ": " + parts.join(", ") + "." : "No named results in this file.";
     for (const r of res) {
       box.appendChild(el("button", { type: "button", class: "item st-" + r.status, title: r.name + " (line " + (r.line + 1) + ")",
-                                      onclick: () => S.editor.gotoLine(r.line, 0) },
+                                      onclick: () => S.editor.gotoLine(r.line, nameCol(r.line, r.short)) },
         el("span", { class: "mark", text: MARK[r.status] || "?" }),
         el("span", null, el("div", { class: "name", text: r.short }), el("div", { class: "sub", text: statusText(r) }))));
     }
@@ -953,7 +954,7 @@
     renderFileBar();
     if (S.st) renderTop();
     renderFiles();
-    if (S.file && S.file.lean) scheduleLean(350);
+    if (S.file && S.file.lean) { scheduleLean(350); scheduleAbout(200); }
   }
   // Which abbreviation types the symbol next to the cursor?  (As VS Code tells on hovering.)
   function symbolHint() {
@@ -976,6 +977,8 @@
   function onCursor(c) {
     showCursor(c);
     if (S.file && S.file.lean && (!S.lastLean || !S.lastLean.goals || S.lastLean.goals.line !== c.line || S.lastLean.version !== S.version)) scheduleLean(120);
+    S.aboutLive = true;
+    scheduleAbout(200);
   }
 
   async function loadFile(path, keepCursor) {
@@ -1000,7 +1003,9 @@
     showCursor(S.editor.cursor());
     setNote(null);
     try { localStorage.setItem("leanPanel.last." + (S.st ? S.st.project.root : ""), path); } catch (e) { /* ignore */ }
-    renderFileBar(); renderFiles(); renderResults(); renderGoals(); renderMessages();
+    S.about = null;
+    if (!(same && keepCursor)) S.aboutLive = false;
+    renderFileBar(); renderFiles(); renderResults(); renderGoals(); renderAbout(); renderMessages();
     if (S.st) renderTop();
     if (f.lean) scheduleLean(0);
     else { api("/api/lean/close", {}).catch(() => {}); S.editor.setMessages([]); }
@@ -1149,6 +1154,7 @@
       renderResults(); renderGoals(); renderMessages();
     }
     if (S.st) renderTop();
+    if (res.done && !res.stale && v === S.version) scheduleAbout(0);          // Lean knows the text now: ask about the place at the cursor
     const again = S.leanAgain || S.version !== v || S.editor.cursor().line !== line;
     S.leanAgain = false;
     if (!res.done) scheduleLean(res.lean && res.lean.status !== "ready" ? 1200 : 300);
@@ -1242,6 +1248,383 @@
         el("div", { class: "where", text: (SEV[m.severity] || "Note") + " at line " + (m.line + 1) }),
         el("pre", { text: m.text })));
     });
+  }
+
+  // ------------------------------------------------------------ the place at the cursor
+
+  // Lean's own word about the place the cursor is at: for a name its statement and the comment
+  // written above it, for a tactic Lean's description of it, for an expression its type.  It is
+  // what an editor shows when the mouse rests on a word.
+
+  const isWordChar = s => /[\p{L}\p{N}_'.!?]/u.test(s);
+  // The whole character at index i of a line (an index may point into the second half of a pair).
+  function charAt(text, i) {
+    if (i < 0 || i >= text.length) return null;
+    const c = text.charCodeAt(i);
+    if (c >= 0xDC00 && c <= 0xDFFF && i > 0) i--;
+    return { at: i, s: String.fromCodePoint(text.codePointAt(i)) };
+  }
+  // Where to ask, for a cursor at column `col` of a line: the character under the cursor, or the
+  // one before it when the cursor stands just behind a word.  Null on empty ground.
+  function placeAt(text, col) {
+    let here = charAt(text, col);
+    const before = charAt(text, col - 1);
+    if (!here || /\s/.test(here.s)) {
+      if (!before || /\s/.test(before.s)) return null;
+      here = before;
+    } else if (!isWordChar(here.s) && before && isWordChar(before.s)) {
+      here = before;
+    }
+    let a = here.at, b = here.at + here.s.length;
+    if (isWordChar(here.s)) {
+      for (let p = charAt(text, a - 1); p && isWordChar(p.s); p = charAt(text, a - 1)) a = p.at;
+      for (let q = charAt(text, b); q && isWordChar(q.s); q = charAt(text, b)) b = q.at + q.s.length;
+    }
+    return { col: here.at, word: text.slice(a, b) };
+  }
+  // Where a result's name stands in the line that begins it.  A click on the result puts the cursor
+  // there, so that the right column shows the result's whole statement, with the variables that
+  // are declared further up.  0 when that line does not show the name.
+  function nameCol(line0, name) {
+    const doc = S.editor.view.state.doc;
+    if (!name || line0 + 1 > doc.lines) return 0;
+    const text = doc.line(line0 + 1).text;
+    for (let k = text.indexOf(name); k >= 0; k = text.indexOf(name, k + 1)) {
+      if (k > 0 && /\s/.test(text[k - 1]) && !isWordChar(text[k + name.length] || " ")) return k;
+    }
+    return 0;
+  }
+  // Is this place of a Lean text inside a comment?  (-- to the end of its line, or /- ... -/,
+  // which may hold further ones.)  Lean answers for the proof around a comment, not for its words.
+  function inComment(text, offset) {
+    const DASH = 45, SLASH = 47, QUOTE = 34, BACK = 92, NL = 10;
+    let depth = 0, i = 0;
+    while (i < offset) {
+      const c = text.charCodeAt(i), d = text.charCodeAt(i + 1);
+      if (depth) {
+        if (c === SLASH && d === DASH) { depth++; i += 2; }
+        else if (c === DASH && d === SLASH) { depth--; i += 2; }
+        else i++;
+      } else if (c === DASH && d === DASH) {
+        const end = text.indexOf("\n", i);
+        if (end < 0 || end >= offset) return true;
+        i = end + 1;
+      } else if (c === SLASH && d === DASH) { depth++; i += 2; }
+      else if (c === QUOTE) {
+        for (i++; i < text.length && text.charCodeAt(i) !== QUOTE && text.charCodeAt(i) !== NL; i++) if (text.charCodeAt(i) === BACK) i++;
+        i++;
+      } else i++;
+    }
+    return depth > 0;
+  }
+
+  function scheduleAbout(delay) {
+    clearTimeout(S.aboutTimer);
+    S.aboutTimer = setTimeout(runAbout, delay);
+  }
+
+  async function runAbout() {
+    const f = S.file;
+    if (!f || !f.lean || S.stopped) { S.about = null; renderAbout(); return; }
+    const c = S.editor.cursor(), doc = S.editor.view.state.doc, row = doc.line(c.line + 1);
+    // Not before the person has put the cursor somewhere: a file opens with it at the very top.
+    const p = S.aboutLive ? placeAt(row.text, c.col) : null;
+    if (!p || inComment(S.editor.getText(), row.from + p.col)) { S.about = null; renderAbout(); return; }
+    const key = S.version + ":" + c.line + ":" + p.col;
+    if (S.about && S.about.key === key && !S.about.pending) return;
+    const waiting = { key, pending: true, word: p.word };
+    const L = S.lastLean;
+    // Lean must have read the text as it stands; runLean asks again when it has.
+    if (!L || !L.done || L.version !== S.version) { S.about = waiting; renderAbout(); return; }
+    if (S.aboutBusy) { S.aboutAgain = true; return; }
+    S.aboutBusy = true;
+    S.about = waiting;
+    renderAbout();
+    let res = null;
+    try { res = await api("/api/lean/about", { path: f.path, version: S.version, line: c.line, col: p.col }); } catch (e) { /* shown elsewhere */ }
+    S.aboutBusy = false;
+    const again = S.aboutAgain;
+    S.aboutAgain = false;
+    if (S.about === waiting) {
+      if (!res) S.about = null;                              // the panel's program did not answer
+      else if (res.stale) scheduleLean(0);                   // Lean has another text than the page thought
+      else if (res.none) S.about = { key, none: true, word: p.word };
+      else S.about = { key, word: p.word, text: res.text, cut: !!res.cut, range: res.range || null };
+      renderAbout();
+    }
+    if (again) scheduleAbout(0);
+  }
+
+  // Lean writes its descriptions in Markdown.  The page draws the small part of Markdown that they
+  // use, as text: nothing in a description is run or loaded.
+  function mdBlocks(text) {
+    const out = [], lines = String(text).replace(/\r\n?/g, "\n").split("\n");
+    let para = [], list = null;
+    const endPara = () => { if (para.length) { out.push({ t: "p", text: para.join(" ") }); para = []; } };
+    const endList = () => { if (list) { out.push({ t: "ul", items: list }); list = null; } };
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const fence = /^\s*(`{3,}|~{3,})\s*([\w-]*)\s*$/.exec(l);
+      if (fence) {
+        endPara(); endList();
+        const body = [], close = new RegExp("^\\s*" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
+        for (i++; i < lines.length && !close.test(lines[i]); i++) body.push(lines[i]);
+        out.push({ t: "code", text: body.join("\n") });
+        continue;
+      }
+      if (/^\s*(\*\s*\*\s*\*[\s*]*|-\s*-\s*-[\s-]*|_\s*_\s*_[\s_]*)$/.test(l)) { endPara(); endList(); out.push({ t: "hr" }); continue; }
+      if (!l.trim()) { endPara(); endList(); continue; }
+      const h = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/.exec(l);
+      if (h) { endPara(); endList(); out.push({ t: "h", text: h[1] }); continue; }
+      const li = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(l);
+      if (li) { endPara(); (list = list || []).push(li[1]); continue; }
+      if (list && /^\s+\S/.test(l)) { list[list.length - 1] += " " + l.trim(); continue; }
+      endList();
+      para.push(l.trim());
+    }
+    endPara(); endList();
+    // No rule at the top or the bottom, and never two in a row.
+    return out.filter((b, i) => b.t !== "hr" || (i > 0 && i < out.length - 1 && out[i - 1].t !== "hr"));
+  }
+  function mdInline(parent, s) {
+    let i = 0, plain = "";
+    const flush = () => { if (plain) { parent.appendChild(document.createTextNode(plain)); plain = ""; } };
+    const letter = ch => !!ch && /[\p{L}\p{N}]/u.test(ch);
+    while (i < s.length) {
+      const c = s[i];
+      if (c === "`") {
+        let k = 1;
+        while (s[i + k] === "`") k++;
+        const j = s.indexOf("`".repeat(k), i + k);
+        if (j > i) { flush(); parent.appendChild(el("code", { text: s.slice(i + k, j).trim() || s.slice(i + k, j) })); i = j + k; continue; }
+      } else if (c === "[") {
+        const m = /^\[([^\]\n]+)\]\(([^)\s]+)\)/.exec(s.slice(i));
+        if (m) {
+          flush();
+          if (m[2].indexOf("https://") === 0) parent.appendChild(el("a", { href: m[2], title: m[2], target: "_blank", rel: "noopener noreferrer", text: m[1] }));
+          else parent.appendChild(document.createTextNode(m[1]));
+          i += m[0].length;
+          continue;
+        }
+      } else if (c === "*" || c === "_") {
+        const mark = s[i + 1] === c ? c + c : c;
+        const j = s.indexOf(mark, i + mark.length);
+        const inner = j > i ? s.slice(i + mark.length, j) : "";
+        // (A mark beside a letter or a digit is left as it is written: the underscore of left_inv is
+        // part of the name, and the stars of 2*k and 3*m are signs.  In doubt the text stays whole.)
+        if (inner && !/^\s|\s$/.test(inner) && !letter(s[i - 1]) && !letter(s[j + mark.length])) {
+          flush();
+          const n = el(mark.length === 2 ? "strong" : "em");
+          mdInline(n, inner);
+          parent.appendChild(n);
+          i = j + mark.length;
+          continue;
+        }
+      } else if (c === "\\" && i + 1 < s.length && /[\\`*_\[\](){}#+.!<>-]/.test(s[i + 1])) {
+        plain += s[i + 1];
+        i += 2;
+        continue;
+      }
+      plain += c;
+      i++;
+    }
+    flush();
+  }
+  function mdNodes(blocks) {
+    return blocks.map(b => {
+      if (b.t === "code") return el("pre", { text: b.text });
+      if (b.t === "hr") return el("hr");
+      if (b.t === "ul") { const u = el("ul"); b.items.forEach(x => { const li = el("li"); mdInline(li, x); u.appendChild(li); }); return u; }
+      const n = el(b.t === "h" ? "h3" : "p");
+      mdInline(n, b.text);
+      return n;
+    });
+  }
+
+  // "Preview.idempotent_eq_e.{u} {G : Type u} ... : x = e" names what it states; "G" or
+  // "∀ (x : G), x ⊗ x = x" is a type alone.  The name, or null.
+  function signatureName(code) {
+    const m = /^([^\s:(){}\[\]⦃⦄,]+?)(?:\.\{[^}]*\})?(?=\s|$)/u.exec(code);
+    if (!m || m[1] === "fun" || /^[∀∃λΣΠ¬]/u.test(m[1])) return null;
+    let depth = 0;
+    for (let i = 0; i < code.length; i++) {
+      const ch = code[i];
+      if ("([{⦃⟨".indexOf(ch) >= 0) depth++;
+      else if (")]}⦄⟩".indexOf(ch) >= 0) depth = Math.max(0, depth - 1);
+      else if (ch === ":" && !depth && /\s/.test(code[i - 1] || "") && /\s/.test(code[i + 1] || "")) return m[1];
+    }
+    return null;
+  }
+  // Lean prints a statement as one long run.  Here each hypothesis gets a line of its own and the
+  // conclusion the last line.  Only the breaks between words change, never a character of the text.
+  // Null when the text is short, has no hypotheses in brackets, or does not have that shape.
+  function flowSignature(code) {
+    const flat = code.replace(/\s*\n\s*/g, " ").trim();
+    const parts = [];
+    let depth = 0, cur = "", colon = -1;
+    for (let i = 0; i < flat.length; i++) {
+      const ch = flat[i];
+      if (colon < 0 && !depth && ch === ":" && flat[i - 1] === " " && flat[i + 1] === " ") {
+        parts.push(cur.trim());
+        cur = "";
+        colon = parts.length;
+        continue;
+      }
+      if ("([{⦃⟨".indexOf(ch) >= 0) {
+        if (colon < 0 && !depth && ch !== "⟨" && cur.trim() && /\s$/.test(cur)) { parts.push(cur.trim()); cur = ""; }
+        depth++;
+      } else if (")]}⦄⟩".indexOf(ch) >= 0) depth = Math.max(0, depth - 1);
+      cur += ch;
+    }
+    if (colon < 2 || flat.length <= 44 || !cur.trim()) return null;
+    const lines = [{ cls: "", text: parts[0] }];
+    parts.slice(1, colon).forEach((b, i, all) => lines.push({ cls: "b", text: b + (i === all.length - 1 ? " :" : "") }));
+    lines.push({ cls: "c", text: cur.trim() });
+    return lines;
+  }
+  // The text of the file that an answer of Lean's is about, if it is short enough to show.
+  function rangeText(r) {
+    if (!r) return null;
+    const doc = S.editor.view.state.doc;
+    if (r.line + 1 > doc.lines) return null;
+    const line = doc.line(r.line + 1).text;
+    let t = r.end_line === r.line ? line.slice(r.col, r.end_col) : line.slice(r.col) + " …";
+    t = t.trim();
+    if (!t) return null;
+    return t.length > 90 ? t.slice(0, 88) + " …" : t;
+  }
+
+  function renderAbout() {
+    const sec = $("aboutBox"), f = S.file, a = S.about;
+    clearTimeout(S.aboutWait);
+    if (!f || !f.lean) { sec.hidden = true; return; }
+    sec.hidden = false;
+    const draw = (title, nodes) => {
+      $("aboutTitle").textContent = "At the cursor" + (title ? ": " + title : "");
+      const box = clear($("about"));
+      box.className = nodes ? "about" : "";
+      (nodes || [el("div", { class: "small muted", text: "Click on a name, a tactic or a symbol in the file. What Lean says about it appears here: the statement of a name, the description of a tactic, the type of an expression." })])
+        .forEach(x => box.appendChild(x));
+    };
+    if (!a) return draw("", null);
+    if (a.pending) {
+      // Lean usually answers at once.  Only a longer wait is worth saying.
+      S.aboutWait = setTimeout(() => { if (S.about === a) draw(a.word, [el("p", { class: "muted", text: "Waiting for Lean …" })]); }, 700);
+      return;
+    }
+    if (a.none) return draw(a.word, [el("p", { class: "muted", text: "Lean has nothing to say about this place." })]);
+    const blocks = mdBlocks(a.text);
+    let title = a.word, nodes;
+    if (blocks.length && blocks[0].t === "code") {
+      const name = signatureName(blocks[0].text);
+      if (name) {
+        title = name;
+        nodes = mdNodes(blocks);
+        const lines = flowSignature(blocks[0].text);
+        if (lines) {
+          nodes[0] = el("pre", { class: "sig" });
+          lines.forEach(l => nodes[0].appendChild(el("div", { class: l.cls, text: l.text })));
+        }
+      } else {
+        // A type and no name: Lean gives the type of the expression that the cursor is in.
+        const expr = rangeText(a.range);
+        nodes = expr ? [el("div", { class: "lead", text: "The expression" }), el("pre", { text: expr }), el("div", { class: "lead", text: "has the type" })]
+                     : [el("div", { class: "lead", text: "The expression around the cursor has the type" })];
+        nodes = nodes.concat(mdNodes(blocks));
+      }
+    } else {
+      // A description.  It is about the tactic or the notation that the place belongs to, which
+      // begins where Lean's answer begins: the word `only` in `simp only [h]` belongs to `simp`.
+      const r = a.range, doc = S.editor.view.state.doc;
+      const head = r && r.line + 1 <= doc.lines ? placeAt(doc.line(r.line + 1).text, r.col) : null;
+      if (head && head.word) title = head.word;
+      nodes = mdNodes(blocks);
+    }
+    if (a.cut) nodes.push(el("p", { class: "muted", text: "(The rest is left out here: it is longer than the panel shows.)" }));
+    draw(title, nodes);
+  }
+
+  // ------------------------------------------------------------ new files
+
+  // Put the cursor at the end of the open file, ready for typing.
+  function endOfFile() {
+    const t = S.editor.getText().split("\n");
+    S.editor.gotoLine(t.length - 1, t[t.length - 1].length);
+  }
+
+  async function openNew(res) {
+    if (!res || !res.ok || !res.open) return;
+    await loadFiles();
+    renderFiles();
+    try { await loadFile(res.open, false); } catch (e) { return notice(false, "The file was made, but the panel could not open it: " + e.message); }
+    if (res.at_end) endOfFile(); else S.editor.focus();
+  }
+
+  async function newFileFlow() {
+    if (S.busy) return;
+    const cur = S.file ? S.file.path : "";
+    const content = el("div");
+    content.appendChild(el("p", { text: "The file is made on your Mac, empty, and opened here. GitHub does not see it until you record and send it." }));
+    content.appendChild(el("label", { text: "Folder and name, ending in .lean, .md or .txt" }));
+    const input = el("input", { type: "text", id: "dlgNewPath", spellcheck: "false", autocomplete: "off",
+                                value: cur.indexOf("/") >= 0 ? cur.slice(0, cur.lastIndexOf("/") + 1) : "", placeholder: "For example: Preview/RightGroup.lean" });
+    content.appendChild(input);
+    const say = el("p", { class: "small muted plan", id: "dlgNewSay" });
+    content.appendChild(say);
+    const care = el("p", { class: "small caution", id: "dlgNewCare", hidden: true });
+    content.appendChild(care);
+    const tick = el("input", { type: "checkbox", id: "dlgNewImport", checked: true });
+    const tickText = el("span");
+    const tickRow = el("label", { class: "tick", hidden: true }, tick, tickText);
+    content.appendChild(tickRow);
+    let plan = null, seq = 0, timer = null;
+    const draw = () => {
+      say.className = "small plan " + (plan && !plan.ok && !plan.unfinished ? "bad" : "muted");
+      say.textContent = !plan ? "" : plan.ok ? "Makes " + plan.path + "." + (plan.note ? " " + plan.note : "") : plan.problem;
+      care.hidden = !(plan && plan.ok && plan.caution);
+      care.textContent = care.hidden ? "" : plan.caution;
+      const imp = plan && plan.ok && plan.imports;
+      tickRow.hidden = !imp;
+      if (imp) tickText.textContent = "Also add the line \"" + imp.line + "\" to " + imp.file + ". Without it, the check of the whole project and GitHub's rebuild do not read the new file.";
+    };
+    const ask = async () => {
+      const mine = ++seq;
+      let p = null;
+      try { p = await api("/api/newfile/plan?path=" + encodeURIComponent(input.value)); } catch (e) { /* shown when the button is pressed */ }
+      if (mine === seq) { plan = p; draw(); }
+      return p;
+    };
+    input.addEventListener("input", () => { plan = null; draw(); clearTimeout(timer); timer = setTimeout(ask, 250); });
+    ask();
+    setTimeout(() => { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }, 0);
+    const pick = await openDialog("New file", content, [
+      { label: "Cancel", value: null },
+      { label: "Make the file", primary: true, check: async () => {
+        clearTimeout(timer);
+        const p = await ask();
+        if (!p) return "The panel's program did not answer. Try again.";
+        if (!p.ok) return p.problem;
+        return { path: p.path, add_import: p.imports ? tick.checked : false };
+      } },
+    ]);
+    clearTimeout(timer);
+    if (!pick) return;
+    // The new file takes the place of the open one in the editor.
+    if (!(await settleUnsaved("make the new file", true))) return;
+    await openNew(await doAction("newfile", pick));
+  }
+
+  async function logTodayFlow() {
+    if (S.busy) return;
+    let p = null;
+    try { p = await api("/api/log/today"); } catch (e) { return notice(false, "Could not look for today's log: " + e.message); }
+    if (S.file && S.file.path === p.path) { notice(true, "Today's log, " + p.path + ", is the file that is open."); return endOfFile(); }
+    if (!p.exists && p.problem) return notice(false, "No log file was made. " + p.problem, true);
+    if (!(await settleUnsaved(p.exists ? "open today's log" : "make today's log", true))) return;
+    if (!p.exists) return openNew(await doAction("logtoday"));
+    try { await loadFile(p.path, false); } catch (e) { return notice(false, "Could not open " + p.path + ": " + e.message); }
+    notice(true, "Opened today's log, " + p.path + ".");
+    endOfFile();
   }
 
   // ------------------------------------------------------------ actions
@@ -1661,6 +2044,8 @@
     $("saveBtn").addEventListener("click", save);
     $("reportBtn").addEventListener("click", copyReport);
     $("copyLineBtn").addEventListener("click", copyLine);
+    $("newFileBtn").addEventListener("click", newFileFlow);
+    $("logBtn").addEventListener("click", logTodayFlow);
     $("quitBtn").addEventListener("click", quit);
     $("activityBtn").addEventListener("click", () => { S.showActivity = !S.showActivity; renderActivity(); });
     $("notifyBtn").addEventListener("click", toggleNotify);
@@ -1689,6 +2074,6 @@
     poll();
   }
 
-  window.LeanPanel = { state: S, scheduleNotes, playSound, lineForClaude };          // for tests and for looking around in the browser's console
+  window.LeanPanel = { state: S, scheduleNotes, playSound, lineForClaude, placeAt, inComment, mdBlocks, signatureName, flowSignature, nameCol };          // for tests and for looking around in the browser's console
   start();
 })();

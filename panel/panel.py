@@ -26,11 +26,12 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.9.2 (29 December 2026)"
+VERSION = "0.9.3 (29 December 2026)"
 PROGRAM = os.path.abspath(__file__)
 HERE = os.path.dirname(PROGRAM)
 PAGE_DIR = os.path.join(HERE, "page")
@@ -351,7 +352,7 @@ class Git:
         env = child_env(for_git=True)
         if kw.get("background"):
             env["GIT_OPTIONAL_LOCKS"] = "0"
-        r = run(argv, self.root, env=env, timeout=timeout, shown=shown)
+        r = run(argv, self.root, env=env, timeout=timeout, shown=shown, stdin=kw.get("stdin"))
         if record is not None:
             record.append(r)
         return r
@@ -420,6 +421,33 @@ class Git:
         names = {b["name"] for b in local}
         return {"local": local, "remote_only": [b for b in remote if b["name"] not in names],
                 "remote": [b["name"] for b in remote], "remote_sha": remote_sha}
+
+    def elsewhere(self, path):
+        """The branches that hold a file of this name while the open branch does not have their
+        changes yet: on this Mac, or on GitHub as this Mac last saw it.  A second file of the same
+        name, made here, would clash with theirs when both branches go into main.
+        A list of {"name", "here"}; `here`: it is the open branch itself, as it stands on GitHub.
+        Empty when there is none, or when Git cannot tell."""
+        r = self.git("for-each-ref", "--no-merged=HEAD", "--format=%(refname)", "refs/heads", "refs/remotes/origin", background=True)
+        refs = [x for x in r["out"].splitlines() if x and x != "refs/remotes/origin/HEAD"] if r["code"] == 0 else []
+        if not refs or "\n" in path:
+            return []
+        ask = "".join("%s:%s\n" % (ref, path) for ref in refs).encode("utf-8")
+        r = self.git("cat-file", "--batch-check=%(objecttype)", stdin=ask, background=True)
+        kinds = r["out"].splitlines() if r["code"] == 0 else []
+        if len(kinds) != len(refs):
+            return []
+        b = self.git("symbolic-ref", "--short", "-q", "HEAD", background=True)
+        cur, out, seen = (b["out"].strip() if b["code"] == 0 else ""), [], set()
+        for ref, kind in zip(refs, kinds):
+            if kind.strip() != "blob":
+                continue
+            remote = ref.startswith("refs/remotes/origin/")
+            name = ref[len("refs/remotes/origin/"):] if remote else ref[len("refs/heads/"):]
+            if name not in seen:
+                seen.add(name)
+                out.append({"name": name, "here": bool(remote and cur and name == cur)})
+        return out
 
     def commit_time(self, sha):
         """When a change was recorded (for one merged on GitHub's page: when it was merged).  None if unknown."""
@@ -1421,6 +1449,55 @@ class Lean:
             term = (t or {}).get("goal") or None
         return tactic, term
 
+    ABOUT_MAX = 12000
+
+    def about(self, path, pv, line, col):
+        """What Lean says about the name, the tactic or the expression at one place of the open file:
+        for a name its statement and the comment written above it, for a tactic Lean's description
+        of it, for an expression its type.  It is Lean's answer to `textDocument/hover`, the
+        question an editor asks when the mouse rests on a word.  `col` counts as the editor does."""
+        with self.lock:
+            c, d = self.client, self.doc
+            if c is None or not c.alive() or d is None or d["path"] != path or d["pv"] != pv or not d["opened"]:
+                return {"stale": True}
+            uri, lines = d["uri"], d["text"].split("\n")
+        if not isinstance(line, int) or not isinstance(col, int) or line < 0 or line >= len(lines):
+            return {"none": True}
+        col = max(0, min(col, utf16_len(lines[line])))
+        try:
+            r = c.request("textDocument/hover", {"textDocument": {"uri": uri},
+                                                 "position": {"line": line, "character": col}}, timeout=15)
+        except (TimeoutError, LeanError):
+            return {"stale": True}              # Lean is busy with a newer text, or has stopped: the page asks again
+        said = self._said(r)
+        if not said.strip():
+            return {"none": True}
+        out = {"text": said[:self.ABOUT_MAX], "cut": len(said) > self.ABOUT_MAX}
+        try:
+            a, b = r["range"]["start"], r["range"]["end"]
+            a, b = (int(a["line"]), int(a["character"])), (int(b["line"]), int(b["character"]))
+            if 0 <= a[0] <= b[0] < len(lines):
+                out["range"] = {"line": a[0], "col": a[1], "end_line": b[0], "end_col": b[1]}
+        except (TypeError, KeyError, ValueError):
+            pass
+        return out
+
+    @staticmethod
+    def _said(r):
+        """The text of an answer to a hover, in whichever of the protocol's three shapes it comes."""
+        def one(x):
+            if isinstance(x, str):
+                return x
+            if isinstance(x, dict) and isinstance(x.get("value"), str):
+                if isinstance(x.get("language"), str):
+                    return "```%s\n%s\n```" % (x["language"], x["value"])
+                return x["value"]
+            return ""
+        c = r.get("contents") if isinstance(r, dict) else None
+        if isinstance(c, list):
+            return "\n\n".join(t for t in map(one, c) if t)
+        return one(c)
+
     def _goals(self, c, d, line):
         """What to show for one line: usually the state before it and the state after it.
 
@@ -2129,6 +2206,250 @@ class App:
             return {"ok": False, "summary": "Not saved: %s" % e}
         return {"ok": True, "sha": sha1_text(data), "summary": "Saved %s." % path}
 
+    # ---- new files -----------------------------------------------------
+    #
+    # The panel makes a file only when it is asked to.  It never writes over a file that is there,
+    # and it never deletes one.  A new Lean file is read by the check of the whole project, and by
+    # GitHub's rebuild, only if another file imports it: so, where the folder has a main file
+    # (Preview.lean for the folder Preview), the panel offers to add the line there.
+
+    LEAN_PART = re.compile(r"^[A-Za-z][A-Za-z0-9_']*$")
+    TEXT_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._'-]*$")
+    NEW_EXAMPLE = "for example Preview/RightGroup.lean"
+
+    def new_file_plan(self, path):
+        """Whether a file of this name can be made, and what making it would do."""
+        plan = {"ok": False, "path": None, "problem": None, "lean": False, "imports": None, "note": None,
+                "caution": None, "unfinished": False}
+
+        def no(text):
+            plan["problem"] = text
+            return plan
+
+        raw = path.strip() if isinstance(path, str) else ""
+        # A name that is not typed to its end yet is no mistake.
+        if not raw:
+            plan["unfinished"] = True
+            return no("Type the folder and the name of the new file, %s." % self.NEW_EXAMPLE)
+        if raw.endswith("/") and "\\" not in raw and ":" not in raw and raw[0] not in "/~" and "//" not in raw:
+            plan["unfinished"] = True
+            return no("Now type the file's name after %s, ending in .lean, .md or .txt." % raw)
+        if "\\" in raw or ":" in raw or raw[0] in "/~":
+            return no("Give the place inside the project, with forward slashes, %s." % self.NEW_EXAMPLE)
+        parts = raw.split("/")
+        if len(raw) > 200 or len(parts) > 8:
+            return no("This name is too long.")
+        if any(x in ("", "..") or x[0] == "." or x != x.strip() or x[-1] == "." for x in parts):
+            return no("No part of the place may be empty, begin with a dot, or end with a dot or a space.")
+        name = parts[-1]
+        ext = os.path.splitext(name)[1]
+        if ext not in EDITABLE:
+            if ext.lower() in EDITABLE:
+                return no("Write the ending in small letters: %s." % ext.lower())
+            return no("End the name with .lean, .md or .txt. The panel makes Lean files and text files.")
+        lean = ext == ".lean"
+        stem = name[:-len(ext)]
+        if parts[0].lower() == "panel":
+            return no("The folder panel holds the panel itself. Choose another place.")
+        if lean:
+            if not all(self.LEAN_PART.match(x) for x in parts[:-1] + [stem]):
+                return no("For a Lean file, each folder and the name itself must begin with a letter and hold only "
+                          "letters, digits, _ and '. Lean reads the place as the file's name: Preview/RightGroup.lean "
+                          "is Preview.RightGroup.")
+        elif not all(self.TEXT_PART.match(x) for x in parts):
+            return no("Use only letters, digits, spaces, hyphens, dots, _ and ' in the names.")
+        # What is there already?  A Mac does not tell Preview from preview, so neither does this.
+        here = self.root
+        for i, part in enumerate(parts):
+            try:
+                names = os.listdir(here)
+            except OSError:
+                names = []
+            same = [x for x in names if x.lower() == part.lower()]
+            if not same:
+                break
+            so_far = "/".join(parts[:i + 1])
+            if i == len(parts) - 1:
+                return no("%s is already there." % "/".join(parts[:i] + [same[0]]))
+            if part not in same:
+                return no("The folder %s is spelled %s here. Type it the same way." % (so_far, same[0]))
+            here = os.path.join(here, part)
+            if not os.path.isdir(here):
+                return no("%s is a file, not a folder." % so_far)
+            if not (os.path.realpath(here) + os.sep).startswith(self.root + os.sep):
+                return no("The folder %s lies outside the project." % so_far)
+        if self.git.git("check-ignore", "-q", "--", raw, background=True)["code"] == 0:
+            return no("Git is told to leave files in this place alone (the project's file .gitignore), so the panel "
+                      "could never record the file. Choose another place.")
+        plan.update(ok=True, path=raw, lean=lean)
+        there = self.git.elsewhere(raw)
+        if there and there[0]["here"]:
+            plan["caution"] = ("Take care: on GitHub this branch already holds a file of this name. Click Get latest "
+                               "first, and the file comes to your Mac.")
+        elif there:
+            plan["caution"] = ("Take care: the branch %s already holds a file of this name, and this branch does not "
+                               "have that branch's changes yet. Two files of one name, made apart, clash when both "
+                               "branches go into main." % self._named(there))
+        if lean:
+            module = ".".join(parts[:-1] + [stem])
+            if len(parts) == 1:
+                plan["note"] = ("A Lean file at the top of the project is read by the check of the whole project "
+                                "only if the project's settings name it or another file imports it.")
+            else:
+                main = parts[0] + ".lean"
+                try:
+                    with open(os.path.join(self.root, main), "r", encoding="utf-8") as f:
+                        text = f.read()
+                except (OSError, UnicodeDecodeError):
+                    text = None
+                if text is None:
+                    plan["note"] = ("No file %s is here to import the new file. The check of the whole project will "
+                                    "read it only when another file imports it." % main)
+                elif re.search(r"(?m)^[ \t]*import[ \t]+%s[ \t]*\r?$" % re.escape(module), text):
+                    plan["note"] = "%s already has the line that imports it." % main
+                else:
+                    plan["imports"] = {"file": main, "line": "import " + module}
+        return plan
+
+    @staticmethod
+    def _named(there):
+        """"larry-2026-12-29", or "larry-2026-12-29 (and 2 more)"."""
+        return there[0]["name"] + (" (and %d more)" % (len(there) - 1) if len(there) > 1 else "")
+
+    @staticmethod
+    def _import_place(text):
+        """After which line of a Lean file a new import goes: the number (from 0) of its last import
+        line that is not inside a comment, or -1 when it has none.  Then the import goes first."""
+        depth, last = 0, -1
+        for i, line in enumerate(text.split("\n")):
+            code, j = "", 0
+            while j < len(line):
+                two = line[j:j + 2]
+                if two == "/-":
+                    depth, j = depth + 1, j + 2
+                elif two == "-/" and depth:
+                    depth, j = depth - 1, j + 2
+                elif two == "--" and not depth:
+                    break
+                else:
+                    if not depth:
+                        code += line[j]
+                    j += 1
+            if re.match(r"\s*import\s+\S", code):
+                last = i
+        return last
+
+    @classmethod
+    def _with_import(cls, text, line):
+        eol = "\r\n" if "\r\n" in text else "\n"
+        lines = text.replace("\r\n", "\n").split("\n")
+        lines.insert(cls._import_place("\n".join(lines)) + 1, line)
+        out = "\n".join(lines)
+        if not out.endswith("\n"):
+            out += "\n"
+        return out.replace("\n", eol)
+
+    def _make(self, rel, text):
+        """Write a new file.  Fails if anything of that name is there."""
+        full = os.path.join(self.root, *rel.split("/"))
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "x", encoding="utf-8", newline="") as f:
+            f.write(text)
+
+    def new_file(self, rec, path, add_import=True):
+        st = self.git.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": st["situation"]["text"] + ASK_CLAUDE}
+        plan = self.new_file_plan(path)
+        if not plan["ok"]:
+            return {"ok": False, "summary": "No file was made. " + plan["problem"]}
+        rel, imp = plan["path"], plan["imports"] if add_import else None
+        try:
+            self._make(rel, "")
+        except OSError as e:
+            return {"ok": False, "summary": "No file was made: %s" % (e.strerror or e)}
+        said = "Made the new file %s." % rel
+        both = False
+        if imp:
+            main = os.path.join(self.root, imp["file"])
+            try:
+                with open(main, "r", encoding="utf-8", newline="") as f:
+                    text = f.read()
+                fd, tmp = tempfile.mkstemp(prefix=".panel-save-", dir=self.root)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                        f.write(self._with_import(text, imp["line"]))
+                    os.chmod(tmp, os.stat(main).st_mode & 0o777)
+                    os.replace(tmp, main)
+                except OSError:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                said += (" Added the line \"%s\" to %s, so that the check of the whole project and GitHub's "
+                         "rebuild read the new file." % (imp["line"], imp["file"]))
+                both = True
+            except (OSError, UnicodeDecodeError) as e:
+                said += (" The line \"%s\" could not be added to %s (%s). Until a file imports the new one, the "
+                         "check of the whole project does not read it." % (imp["line"], imp["file"], getattr(e, "strerror", None) or e))
+        elif plan["lean"] and plan["imports"]:
+            said += (" No file imports it yet, as you chose. Until one does, the check of the whole project and "
+                     "GitHub's rebuild do not read it.")
+        elif plan["note"]:
+            said += " " + plan["note"]
+        said += (" Both are on your Mac only, until you record and send them." if both
+                 else " It is on your Mac only, until you record and send it.")
+        if plan["caution"]:
+            said += " " + plan["caution"]
+        return {"ok": True, "summary": said, "files_changed": True, "open": rel, "stays": bool(plan["caution"])}
+
+    def log_today_plan(self):
+        """The person's log file for today: log/2026-12-30-larry.md, from the date and the first word
+        of the name that Git has.  One file for each person and day, so that two people never add
+        to the same file at once."""
+        who = (self.git.identity()["name"].split() or [""])[0]
+        # (plain letters for the file's name: José gives jose)
+        plain = unicodedata.normalize("NFKD", who).encode("ascii", "ignore").decode("ascii")
+        tag = re.sub(r"[^a-z0-9]+", "-", plain.lower()).strip("-")
+        day = time.strftime("%Y-%m-%d")
+        name = "%s%s.md" % (day, "-" + tag if tag else "")
+        try:
+            there = [x for x in os.listdir(os.path.join(self.root, "log")) if x.lower() == name.lower()]
+        except OSError:
+            there = []
+        if there:
+            return {"path": "log/" + there[0], "exists": True, "problem": None, "day": day, "who": who}
+        path = "log/" + name
+        problem = self.new_file_plan(path)["problem"]
+        there = [] if problem else self.git.elsewhere(path)
+        if there and there[0]["here"]:
+            problem = ("Today's log, %s, is already on GitHub in this branch. Click Get latest to bring it to your "
+                       "Mac, then click Today's log again." % path)
+        elif there:
+            problem = ("Today's log, %s, is already in the branch %s, and this branch does not have that branch's "
+                       "changes yet. A second file of the same name would clash with it when both branches go into "
+                       "main. To add to that log, open the branch %s from the Branch menu."
+                       % (path, self._named(there), there[0]["name"]))
+        return {"path": path, "exists": False, "problem": problem, "day": day, "who": who}
+
+    def log_today(self, rec):
+        st = self.git.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": st["situation"]["text"] + ASK_CLAUDE}
+        plan = self.log_today_plan()
+        if plan["exists"]:
+            return {"ok": True, "summary": "Today's log is %s." % plan["path"], "open": plan["path"], "at_end": True}
+        if plan["problem"]:
+            return {"ok": False, "summary": "No log file was made. " + plan["problem"]}
+        head = "# %s%s\n\n" % (plan["day"], ", " + plan["who"] if plan["who"] else "")
+        try:
+            self._make(plan["path"], head)
+        except OSError as e:
+            return {"ok": False, "summary": "No log file was made: %s" % (e.strerror or e)}
+        return {"ok": True, "files_changed": True, "open": plan["path"], "at_end": True,
+                "summary": "Made today's log, %s. It is on your Mac only, until you record and send it." % plan["path"]}
+
     # ---- actions -------------------------------------------------------
 
     def act(self, label, fn, look=False):
@@ -2383,6 +2704,10 @@ class App:
             return self.act("Bring %s into this branch" % g.default_branch(), g.bring_default)
         if name == "build":
             return self.act("Check whole project", self.build)
+        if name == "newfile":
+            return self.act("New file", lambda rec: self.new_file(rec, body.get("path"), body.get("add_import") is not False))
+        if name == "logtoday":
+            return self.act("Today's log", self.log_today)
         if name == "mathlib":
             return self.start_mathlib()
         return {"ok": False, "summary": "Unknown action."}
@@ -2962,6 +3287,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"diff": redact(app.git.diff(q.get("path") or None))})
             if u.path == "/api/report":
                 return self._json(200, {"report": app.report()})
+            if u.path == "/api/newfile/plan":
+                return self._json(200, app.new_file_plan(q.get("path", "")))
+            if u.path == "/api/log/today":
+                return self._json(200, app.log_today_plan())
             return self._json(404, {"error": "Unknown address."})
         except ConnectionError:
             pass                       # the browser closed the connection; nothing to answer
@@ -2998,6 +3327,11 @@ class Handler(BaseHTTPRequestHandler):
                                                       int(body.get("version") or 0),
                                                       int(line) if isinstance(line, int) else None,
                                                       float(body.get("wait") or 8)))
+            if u.path == "/api/lean/about":
+                line, col = body.get("line"), body.get("col")
+                if isinstance(line, bool) or isinstance(col, bool) or not isinstance(line, int) or not isinstance(col, int):
+                    return self._json(400, {"error": "Bad request."})
+                return self._json(200, app.lean.about(body.get("path", ""), int(body.get("version") or 0), line, col))
             if u.path == "/api/lean/close":
                 app.lean.close_doc()
                 return self._json(200, {"ok": True})

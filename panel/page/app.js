@@ -1086,7 +1086,9 @@
       const next = pickFile();
       if (!next || next === gone) { goneNote(); return; }
       await loadFile(next, false);
-      setNote("instead", gone + " is not here any more (another branch, or it was removed). The panel opened " + next + " instead.",
+      S.goneWas = gone;
+      setNote("instead", gone + " is not among the files as they now stand on your Mac (another branch, or it was removed). The panel opened "
+              + next + " instead. If the file is on GitHub in this branch, Get latest brings it.",
               [{ label: "Close", run: () => setNote(null) }]);
     } catch (e) {
       goneNote();
@@ -1630,9 +1632,10 @@
   // ------------------------------------------------------------ actions
 
   // Which button shows the moving stripe while an action runs, and what the action is called.
-  const BUTTON_OF = { get: "get", replay: "get", build: "build", record: "record", send: "send", undo: "undo", switch: "branch", newbranch: "branch", bringmain: "branch" };
+  const BUTTON_OF = { get: "get", replay: "get", build: "build", record: "record", send: "send", undo: "undo", switch: "branch", newbranch: "branch", bringmain: "branch",
+                      review: "review" };
   const NAME_OF = { get: "Get latest", replay: "Get latest", build: "Check whole project", record: "Record my change", send: "Send to GitHub",
-                    undo: "Undo my edits", switch: "Switch branch", newbranch: "New branch", bringmain: "Bring main into this branch" };
+                    undo: "Undo my edits", switch: "Switch branch", newbranch: "New branch", bringmain: "Bring main into this branch", review: "Review" };
 
   async function doAction(name, extra) {
     if (S.busy) return null;
@@ -1953,6 +1956,235 @@
 
   async function loadFiles() {
     try { S.files = (await api("/api/files")).files; } catch (e) { /* shown elsewhere */ }
+    // The file that was missing is back (Get latest brought it, or its branch is open again): the
+    // notice about it has nothing left to say.
+    if (S.noteKind === "instead" && S.goneWas && (S.files || []).some(f => f.path === S.goneWas)) { S.goneWas = null; setNote(null); }
+  }
+
+  // ------------------------------------------------------------ the review
+  //
+  // What to read before a branch goes into main.  The panel's program gathers it (see Review in
+  // panel.py); the page only sets it out.  Every text is drawn as text.
+
+  const TONE_OF = { proved: "ok", open: "warn", rests: "warn", axiom: "warn", axioms: "warn", unknown: "warn" };
+
+  function showReview(on) {
+    document.querySelector("main").classList.toggle("reviewing", !!on);
+    $("review").hidden = !on;
+    if (on) { $("review").scrollTop = 0; reviewAge(); }
+    else if (S.editor) S.editor.focus();
+  }
+
+  // A review is of one state of the files.  When the branch has changed since, or a file has been
+  // saved, recorded or brought from GitHub, the line beside the title says so.
+  function reviewAge() {
+    const d = S.review, st = S.st, w = $("reviewWhen");
+    if (!d || !st || !st.git) return;
+    // (both lists are put in order here, in the same way, so that the order the program used does not matter)
+    const key = (branch, oid, files) => JSON.stringify([branch, oid || null, files.map(f => f[0] + "\n" + f[1]).sort()]);
+    const now = key(st.git.branch, st.git.oid, (st.git.files || []).map(f => [f.path, f.kind]));
+    const stale = !!(d.of && d.of[1]) && key(d.of[0], d.of[1], d.of[2] || []) !== now;
+    const text = "made at " + clock(d.made) + ", change " + (d.head || "?") + (stale ? ". The branch or its files have changed since: click Review again." : "");
+    if (w.textContent !== text) w.textContent = text;
+    w.className = stale ? "small stale" : "small muted";
+  }
+
+  async function reviewFlow() {
+    if (S.busy) return;
+    // The review reads the files on your Mac, so what stands only in the editor has to be saved first.
+    if (S.dirty && !(await settleUnsaved("make the review", false))) return;
+    const res = await doAction("review");
+    if (!res || !res.review) return;
+    S.review = res.review;
+    renderReview();
+    showReview(true);
+  }
+
+  // From the review to the place in a file.
+  async function openAt(path, line1) {
+    showReview(false);
+    try {
+      if (!S.file || S.file.path !== path) await loadFile(path, false);
+      S.editor.gotoLine(Math.max(0, line1 - 1), 0);
+    } catch (e) { notice(false, "Could not open " + path + ": " + e.message); }
+  }
+
+  // A statement as Lean prints it: one hypothesis to a line when it is long.
+  function sigNode(sig, plain) {
+    const lines = plain ? null : flowSignature(sig);
+    if (!lines) return el("pre", { text: sig });
+    const pre = el("pre", { class: "sig" });
+    lines.forEach(l => pre.appendChild(el("div", { class: l.cls, text: l.text })));
+    return pre;
+  }
+
+  function diffNode(places) {
+    const box = el("div", { class: "rdiff" });
+    (places || []).forEach(p => {
+      box.appendChild(el("div", { class: "at", text: "line " + p.at }));
+      p.minus.forEach(l => box.appendChild(el("div", { class: "minus", text: "- " + l })));
+      p.plus.forEach(l => box.appendChild(el("div", { class: "plus", text: "+ " + l })));
+      if (p.more) box.appendChild(el("div", { class: "at", text: "… " + p.more + " more lines" }));
+    });
+    return box;
+  }
+
+  const CHANGED_HOW = {
+    body: "Lean prints its statement as before. What changed is its body: what it is defined to be.",
+    statement: "Lean prints the statement as before. The difference is in what is not printed: an implicit argument, a universe or an instance.",
+    parts: "Lean prints its statement as before. What changed is one of its parts: a constructor, or something Lean made for it.",
+    kind: "It is now a different kind of thing.",
+  };
+
+  // One result: its kind and name, where it stands, its comment, its statement, its state.
+  function resultCard(r, how) {
+    const card = el("div", { class: "rcard" });
+    const gone = how === "removed";
+    const label = r.name || (r.kind === "notation" ? "" : r.short);
+    card.appendChild(el("div", { class: "rhead" },
+      el("span", { class: "rkind", text: (r.private ? "private " : "") + r.kind }),
+      label ? (gone ? el("span", { class: "rname", text: label })
+                    : el("a", { href: "#", class: "rname", text: label, title: "Opens " + r.path + " at line " + r.line,
+                                onclick: e => { e.preventDefault(); openAt(r.path, r.line); } })) : null,
+      gone ? el("span", { class: "rwhere", text: r.path + ", line " + r.line + " (as it was)" })
+           : el("a", { href: "#", class: "rwhere", text: r.path + ", line " + r.line, onclick: e => { e.preventDefault(); openAt(r.path, r.line); } }),
+      el("span", { class: "spacer" }),
+      r.state ? el("span", { class: "rmark " + (typeof TONE_OF[r.status] === "string" ? TONE_OF[r.status] : ""), text: r.state }) : null));
+    const body = el("div", { class: "about" });
+    if (r.doc) {
+      const doc = el("div", { class: "rdoc" });
+      mdNodes(mdBlocks(r.doc)).forEach(n => doc.appendChild(n));
+      body.appendChild(doc);
+    }
+    const differs = how === "changed" && r.before && r.before.sig !== r.sig;
+    if (differs) body.appendChild(el("div", { class: "rlabel", text: "Now, as Lean reads it" }));
+    if (r.sig) body.appendChild(sigNode(r.sig, r.kind === "notation" || !r.name));
+    (r.also || []).forEach(a => body.appendChild(el("p", { class: "lead", text: "Made with it: " + a.kind + " " + a.sig })));
+    if (how === "changed") {
+      if (differs) {
+        body.appendChild(el("div", { class: "rlabel", text: "Before, as Lean read it" }));
+        body.appendChild(sigNode(r.before.sig, false));
+      } else if (r.before) {
+        body.appendChild(el("p", { class: "rnote", text: CHANGED_HOW[r.what] || CHANGED_HOW.statement }));
+      }
+      if ((r.places || []).length) {
+        body.appendChild(el("div", { class: "rlabel", text: "The lines that changed" }));
+        body.appendChild(diffNode(r.places));
+      }
+    }
+    if (how === "rests") body.appendChild(el("p", { class: "rnote", text: "Its wording is unchanged. It rests on: " + (r.why || []).join(", ") + "." }));
+    if ((r.used_by || []).length) body.appendChild(el("p", { class: "rnote", text: "These rest on it, their wording unchanged: " + r.used_by.join(", ") + "." }));
+    card.appendChild(body);
+    return card;
+  }
+
+  function renderReview() {
+    const d = S.review, box = clear($("reviewBody"));
+    if (!d) return;
+    const branchReview = d.mode !== "none" && !d.on_default;
+    $("reviewTitle").textContent = branchReview ? "Review of the branch " + d.branch + ", against " + d.default : "Review of " + (d.branch || d.project);
+    reviewAge();
+    const h = t => box.appendChild(el("h3", { text: t }));
+
+    h("The state of things");
+    const ul = el("ul", { class: "rstate" });
+    const MARKS = { ok: "✓", warn: "!", bad: "✗", info: "·" };
+    d.state.forEach(l => ul.appendChild(el("li", { class: l.kind }, el("span", { class: "m", text: MARKS[l.kind] || "·" }), el("span", { text: l.text }))));
+    box.appendChild(ul);
+
+    const c = d.changes;
+    if (c) {
+      h(d.on_default ? "What is changed on this Mac" : "What this branch changes");
+      const sum = el("div", { class: "rsum" });
+      [["added", "new"], ["changed", "changed"], ["rests", "resting on a change"], ["removed", "removed"]].forEach(([k, w]) =>
+        sum.appendChild(el("span", { class: c[k].length ? "n" : "", text: c[k].length + " " + w })));
+      box.appendChild(sum);
+      box.appendChild(el("p", { class: "small muted", text: c.exact
+        ? "Compared result by result, as Lean holds them. A result is listed as changed when Lean's own form of it differs, whether or not its lines were touched."
+        : "Compared by the text of the files only. The panel cannot tell here whether a statement whose lines are untouched still means the same." }));
+      if (!(c.added.length || c.changed.length || c.rests.length || c.removed.length))
+        box.appendChild(el("p", { text: "No statement or definition is new, changed or removed." }));
+      [["added", "New"], ["changed", "Changed"], ["rests", "Wording unchanged, resting on something changed"], ["removed", "Removed"]].forEach(([k, title]) => {
+        if (!c[k].length) return;
+        box.appendChild(el("h4", { text: title + " (" + c[k].length + ")" }));
+        c[k].forEach(r => box.appendChild(resultCard(r, k)));
+      });
+      if (c.quiet.length) {
+        box.appendChild(el("h4", { text: "Changed without a change of meaning" }));
+        const proofs = c.quiet.filter(q => q.what === "proof").map(q => q.name), texts = c.quiet.filter(q => q.what !== "proof").map(q => q.name);
+        if (proofs.length) box.appendChild(el("p", { text: "Proof changed, statement " + (c.exact ? "the same" : "untouched") + ": " + proofs.join(", ") + "." }));
+        if (texts.length) box.appendChild(el("p", { text: "Text changed, the same to Lean: " + texts.join(", ") + "." }));
+      }
+      if (c.comments.length) {
+        box.appendChild(el("h4", { text: "Comments changed" }));
+        c.comments.forEach(m => {
+          const card = el("div", { class: "rcard" });
+          card.appendChild(el("div", { class: "rhead" },
+            el("a", { href: "#", class: "rname", text: m.name, onclick: e => { e.preventDefault(); openAt(m.path, m.line); } }),
+            el("span", { class: "rwhere", text: m.path + ", line " + m.line })));
+          card.appendChild(diffNode([{ at: m.line, minus: (m.before || "").split("\n").filter(x => x.trim()), plus: (m.after || "").split("\n").filter(x => x.trim()) }]));
+          box.appendChild(card);
+        });
+      }
+      if (c.lines.length) {
+        box.appendChild(el("h4", { text: "Other changed lines in Lean files" }));
+        box.appendChild(el("p", { class: "small muted", text: "Lines outside any single result: imports, variables, namespaces, options. They can change what the statements below them mean."
+          + (c.exact ? " Lean's reading of every statement was compared, so such an effect shows above." : "") }));
+        c.lines.forEach(f => {
+          box.appendChild(el("div", { class: "rfile", text: f.path + (f.kind === "new" ? " (new file)" : f.kind === "removed" ? " (removed)" : "") }));
+          box.appendChild(diffNode(f.places));
+        });
+      }
+      const others = c.files.filter(f => f.group !== "lean");
+      if (others.length) {
+        box.appendChild(el("h4", { text: "Other files" }));
+        const l = el("ul", { class: "rlist" });
+        others.forEach(f => l.appendChild(el("li", { text: f.path + " (" + f.kind + ")" })));
+        box.appendChild(l);
+      }
+    }
+
+    if (d.listed) {
+      h("Proofs that are missing");
+      if (!d.waiting.length) box.appendChild(el("p", { text: "None." }));
+      else {
+        const l = el("ul", { class: "rlist" });
+        d.waiting.forEach(r => l.appendChild(el("li", null,
+          el("a", { href: "#", class: "mono", text: r.name || r.short, onclick: e => { e.preventDefault(); openAt(r.path, r.line); } }),
+          " (" + r.path + ", line " + r.line + "): " + r.state)));
+        box.appendChild(l);
+      }
+      h("Axioms");
+      box.appendChild(el("p", { text: d.axioms.text }));
+      if (d.axioms.declared.length || d.axioms.beyond.length) {
+        const l = el("ul", { class: "rlist" });
+        d.axioms.declared.forEach(n => l.appendChild(el("li", { text: n + " is declared as an axiom: assumed without proof." })));
+        d.axioms.beyond.forEach(b => l.appendChild(el("li", { text: b.name + " rests on " + b.axioms.join(", ") + "." })));
+        box.appendChild(l);
+      }
+    }
+    if (d.flags.length) {
+      h("Worth a look");
+      d.flags.forEach(f => {
+        const w = el("div", { class: "rflag" }, el("div", { text: f.text }));
+        const l = el("ul");
+        f.items.forEach(i => l.appendChild(el("li", { class: "mono", text: i })));
+        w.appendChild(l);
+        box.appendChild(w);
+      });
+    }
+    if (d.listed) {
+      // (looked up with `has`: one of Lean's kinds is called "constructor", which every object of the browser answers to)
+      const MANY = { class: "classes", inductive: "inductive types", opaque: "opaque declarations" }, ONE = { inductive: "inductive type", opaque: "opaque declaration" };
+      const has = (table, k) => Object.prototype.hasOwnProperty.call(table, k);
+      const kinds = Object.keys(d.counts).map(k => d.counts[k] + " " + (d.counts[k] === 1 ? (has(ONE, k) ? ONE[k] : k) : (has(MANY, k) ? MANY[k] : k + "s"))).join(", ");
+      h("Every result of the project (" + d.total + ")");
+      box.appendChild(el("p", { class: "small muted", text: kinds + ". Each is shown as Lean reads it, with every hypothesis written out. A click on a name opens its file there." }));
+      d.every.forEach(f => {
+        box.appendChild(el("div", { class: "rfile", text: f.path }));
+        f.results.forEach(r => box.appendChild(resultCard(r, "all")));
+      });
+    }
   }
 
   // Bottom row: which version of the panel is running, and whether a newer one has come to the Mac
@@ -1980,6 +2212,7 @@
     watchRebuild(st);
     watchFetch(st);
     renderAll();
+    if (!$("review").hidden) reviewAge();
     if (!(S.lastLean && S.lastLean.goals)) renderGoals();   // until Lean is ready, that column says why
     checkFileOnDisk();
     if (changed) { await loadFiles(); renderFiles(); }
@@ -2037,6 +2270,7 @@
         if (a === "record") recordFlow();
         else if (a === "undo") undoFlow();
         else if (a === "get") getFlow();
+        else if (a === "review") reviewFlow();
         else doAction(a);
       });
     });
@@ -2046,6 +2280,9 @@
     $("copyLineBtn").addEventListener("click", copyLine);
     $("newFileBtn").addEventListener("click", newFileFlow);
     $("logBtn").addEventListener("click", logTodayFlow);
+    $("reviewBackBtn").addEventListener("click", () => showReview(false));
+    $("reviewAgainBtn").addEventListener("click", reviewFlow);
+    $("reviewCopyBtn").addEventListener("click", () => { if (S.review) copyText(S.review.text, "Review copied. Paste it where you want to keep it (Command-V).", "The review as text"); });
     $("quitBtn").addEventListener("click", quit);
     $("activityBtn").addEventListener("click", () => { S.showActivity = !S.showActivity; renderActivity(); });
     $("notifyBtn").addEventListener("click", toggleNotify);
@@ -2074,6 +2311,7 @@
     poll();
   }
 
-  window.LeanPanel = { state: S, scheduleNotes, playSound, lineForClaude, placeAt, inComment, mdBlocks, signatureName, flowSignature, nameCol };          // for tests and for looking around in the browser's console
+  window.LeanPanel = { state: S, scheduleNotes, playSound, lineForClaude, placeAt, inComment, mdBlocks, signatureName, flowSignature, nameCol,
+                       renderReview, showReview };          // for tests and for looking around in the browser's console
   start();
 })();

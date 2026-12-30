@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -692,6 +693,22 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("? input.value.trim() :", self.js)
         self.assertIn("branch: pick.name", self.js)
 
+    def test_version_0_9_3_has_its_places(self):
+        for word in ('id="newFileBtn"', 'id="logBtn"', 'id="aboutBox"', 'id="aboutTitle"', 'id="about"'):
+            self.assertIn(word, self.html)
+        for word in ('"/api/lean/about"', '"/api/newfile/plan?path="', '"/api/log/today"', 'doAction("newfile"', 'doAction("logtoday")',
+                     "flowSignature(", "inComment(", "plan.caution"):
+            self.assertIn(word, self.js)
+
+    def test_what_lean_and_git_say_is_drawn_as_text(self):
+        # Lean's descriptions come from the libraries a project uses, and are written in Markdown.  The page
+        # draws them piece by piece as text.  It never hands a text to the browser to read as a page.
+        import re as _re
+        for way in (r"\.innerHTML\s*[+]?=[^=]", r"\.outerHTML\s*[+]?=[^=]", r"insertAdjacentHTML", r"document\.write", r"\beval\(", r"new Function\("):
+            self.assertIsNone(_re.search(way, self.js), way)
+        # a link in a description opens only an https address, and shows where it leads
+        self.assertIn('if (m[2].indexOf("https://") === 0) parent.appendChild(el("a", { href: m[2], title: m[2], target: "_blank", rel: "noopener noreferrer"', self.js)
+
     def test_version_0_9_2_has_its_places(self):
         for word in ('gh.signed ? ", signed in" : ""', '"ghSign"', "gh.unsigned_why", "gh.idle"):
             self.assertIn(word, self.js)
@@ -826,6 +843,314 @@ if [ "$FAKE_CURL" = "refused" ]; then
 fi
 exit 0
 """
+
+
+class NewFileTests(unittest.TestCase):
+    """Version 0.9.3: the panel makes a file when it is asked to, and today's log."""
+
+    def setUp(self):
+        self.sb = Sandbox(with_project=True)
+        self.app = panel.App(self.sb.work)
+        self.day = time.strftime("%Y-%m-%d")
+
+    def tearDown(self):
+        self.app.shutdown()
+        self.sb.close()
+
+    def plan(self, path):
+        return self.app.new_file_plan(path)
+
+    def there(self, path):
+        return os.path.exists(os.path.join(self.sb.work, *path.split("/")))
+
+    def test_a_name_not_typed_to_its_end_is_no_mistake(self):
+        for typed in ("", "   ", "Preview/", "blueprint/notes/", None):
+            p = self.plan(typed)
+            self.assertEqual((p["ok"], p["unfinished"]), (False, True), typed)
+        self.assertIn("for example Preview/RightGroup.lean", self.plan("")["problem"])
+        self.assertEqual(self.plan("Preview/")["problem"], "Now type the file's name after Preview/, ending in .lean, .md or .txt.")
+
+    def test_names_that_are_refused_and_why(self):
+        for typed, why in (
+                ("/etc/x.md", "inside the project"), ("~/x.md", "inside the project"), ("C:x.md", "inside the project"),
+                ("Preview\\X.lean", "inside the project"), ("//x.md", "inside the project"),
+                ("../x.md", "No part of the place"), ("Preview/../x.md", "No part of the place"), (".github/x.md", "No part of the place"),
+                ("Preview//X.lean", "No part of the place"), ("Preview/ X.lean", "No part of the place"), ("a/b./c.md", "No part of the place"),
+                ("Preview/.hidden.md", "No part of the place"),
+                ("a/a/a/a/a/a/a/a/x.md", "too long"), ("x" * 198 + ".md", "too long"),
+                ("Preview/RightGroup", "End the name with .lean, .md or .txt"), ("Preview/x.py", "End the name with"),
+                ("Preview/RightGroup.LEAN", "Write the ending in small letters: .lean."), ("notes.Md", "small letters: .md."),
+                ("panel/x.md", "holds the panel itself"), ("Panel/tests/x.md", "holds the panel itself"),
+                ("Preview/right group.lean", "For a Lean file"), ("Preview/2nd.lean", "For a Lean file"), ("Preview/Right-Group.lean", "For a Lean file"),
+                ("Preview/Right.Group.lean", "For a Lean file"), ("my notes/X.lean", "For a Lean file"), ("Preview/Größe.lean", "For a Lean file"),
+                ("notes/über.md", "Use only letters, digits"), ("notes/a*b.md", "Use only letters, digits"), ("notes/-x.md", "Use only letters, digits"),
+                ("Preview/LeftGroup.lean", "Preview/LeftGroup.lean is already there."), ("Preview/leftgroup.lean", "Preview/LeftGroup.lean is already there."),
+                ("preview/RightGroup.lean", "The folder preview is spelled Preview here. Type it the same way."),
+                ("LOG/x.md", "The folder LOG is spelled log here."), ("Preview.lean/x.md", "Preview.lean is a file, not a folder."),
+                ("lakefile.toml/x.md", "lakefile.toml is a file, not a folder."), ("log/2026-12-14-LARRY.md", "log/2026-12-14-larry.md is already there.")):
+            p = self.plan(typed)
+            self.assertEqual((p["ok"], p["unfinished"]), (False, False), typed)
+            self.assertIn(why, p["problem"], typed)
+        # nothing was made by asking
+        self.assertEqual(sh(["git", "status", "--porcelain"], self.sb.work), "")
+
+    def test_names_that_are_taken(self):
+        for typed, lean, imports, note in (
+                ("Preview/RightGroup.lean", True, {"file": "Preview.lean", "line": "import Preview.RightGroup"}, None),
+                ("  Preview/RightGroup.lean ", True, {"file": "Preview.lean", "line": "import Preview.RightGroup"}, None),
+                ("Preview/Sub/Deep_er'.lean", True, {"file": "Preview.lean", "line": "import Preview.Sub.Deep_er'"}, None),
+                ("Other/First.lean", True, None, "No file Other.lean is here to import the new file."),
+                ("Top.lean", True, None, "only if the project's settings name it or another file imports it"),
+                ("README.md", False, None, None), ("blueprint/my notes 2.md", False, None, None), ("log/extra.txt", False, None, None)):
+            p = self.plan(typed)
+            self.assertTrue(p["ok"], (typed, p["problem"]))
+            self.assertEqual((p["path"], p["lean"], p["imports"], p["caution"]), (typed.strip(), lean, imports, None), typed)
+            if note:
+                self.assertIn(note, p["note"], typed)
+            else:
+                self.assertIsNone(p["note"], typed)
+
+    def test_a_place_that_git_leaves_alone(self):
+        self.sb.write(".gitignore", self.sb.read(".gitignore") + "scratch/\n*.tmp.md\n")
+        for typed in ("scratch/x.md", "scratch/deep/X.lean", "notes/a.tmp.md"):
+            p = self.plan(typed)
+            self.assertFalse(p["ok"], typed)
+            self.assertIn("could never record the file", p["problem"])
+        self.assertTrue(self.plan("notes/a.md")["ok"])
+
+    @unittest.skipUnless(os.name == "posix", "needs a link to a folder")
+    def test_a_folder_that_leads_out_of_the_project(self):
+        os.symlink(self.sb.home, os.path.join(self.sb.work, "out"))
+        p = self.plan("out/x.md")
+        self.assertEqual((p["ok"], p["problem"]), (False, "The folder out lies outside the project."))
+        r = self.app.do_action({"name": "newfile", "path": "out/x.md"})
+        self.assertFalse(r["ok"])
+        self.assertEqual(os.listdir(self.sb.home), [])
+
+    def test_a_lean_file_and_the_line_that_imports_it(self):
+        r = self.app.do_action({"name": "newfile", "path": "Preview/RightGroup.lean"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertEqual(r["summary"], 'Made the new file Preview/RightGroup.lean. Added the line "import Preview.RightGroup" to Preview.lean, '
+                         "so that the check of the whole project and GitHub's rebuild read the new file. "
+                         "Both are on your Mac only, until you record and send them.")
+        self.assertEqual((r["open"], r["files_changed"], r["stays"]), ("Preview/RightGroup.lean", True, False))
+        self.assertEqual(self.sb.read("Preview/RightGroup.lean"), "")
+        self.assertEqual(self.sb.read("Preview.lean"), "import Preview.LeftGroup\nimport Preview.RightGroup\n")
+        self.assertEqual(r["state"]["git"]["files"], [{"path": "Preview.lean", "kind": "edited"}, {"path": "Preview/RightGroup.lean", "kind": "new"}])
+        # the action is in the list of what was done, and it ran no command
+        last = r["state"]["activity"][-1]
+        self.assertEqual((last["label"], last["ok"], last["commands"]), ("New file", True, []))
+        # the new file can be opened and saved like any other
+        self.assertIn("Preview/RightGroup.lean", [f["path"] for f in self.app.files(fresh=True)])
+        f = self.app.read_file("Preview/RightGroup.lean")
+        self.assertEqual((f["text"], f["lean"], f["editable"]), ("", True, True))
+        self.assertTrue(self.app.save_file("Preview/RightGroup.lean", "namespace Preview\nend Preview\n", f["sha"], f["eol"], False)["ok"])
+        # a second time: nothing is made and nothing is added
+        r = self.app.do_action({"name": "newfile", "path": "Preview/RightGroup.lean"})
+        self.assertEqual((r["ok"], r["summary"]), (False, "No file was made. Preview/RightGroup.lean is already there."))
+        self.assertEqual(self.sb.read("Preview/RightGroup.lean"), "namespace Preview\nend Preview\n")
+        self.assertEqual(self.sb.read("Preview.lean"), "import Preview.LeftGroup\nimport Preview.RightGroup\n")
+        # Record takes the two together
+        r = self.app.do_action({"name": "record", "paths": ["Preview.lean", "Preview/RightGroup.lean"], "message": "A file for right groups",
+                                "new_branch": "right-groups"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertEqual(sorted(sh(["git", "show", "--name-only", "--format=", "HEAD"], self.sb.work).split()), ["Preview.lean", "Preview/RightGroup.lean"])
+
+    def test_without_the_import_and_where_none_is_needed(self):
+        r = self.app.do_action({"name": "newfile", "path": "Preview/Third.lean", "add_import": False})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertIn("No file imports it yet, as you chose.", r["summary"])
+        self.assertIn("It is on your Mac only", r["summary"])
+        self.assertEqual(self.sb.read("Preview.lean"), "import Preview.LeftGroup\n")
+        # the line is there already
+        self.sb.write("Preview.lean", "import Preview.LeftGroup\n  import Preview.Fourth  \n")
+        self.assertEqual(self.plan("Preview/Fourth.lean")["note"], "Preview.lean already has the line that imports it.")
+        r = self.app.do_action({"name": "newfile", "path": "Preview/Fourth.lean"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertIn("Preview.lean already has the line that imports it.", r["summary"])
+        self.assertEqual(self.sb.read("Preview.lean"), "import Preview.LeftGroup\n  import Preview.Fourth  \n")
+        # a line that only looks like it, in a longer name, does not count
+        self.assertEqual(self.plan("Preview/Four.lean")["imports"], {"file": "Preview.lean", "line": "import Preview.Four"})
+        # a folder without a main file, and folders that are not there yet
+        r = self.app.do_action({"name": "newfile", "path": "Other/Deep/First.lean"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertIn("No file Other.lean is here to import the new file.", r["summary"])
+        self.assertTrue(self.there("Other/Deep/First.lean"))
+        # a text file
+        r = self.app.do_action({"name": "newfile", "path": "blueprint/notes/overview.md"})
+        self.assertEqual(r["summary"], "Made the new file blueprint/notes/overview.md. It is on your Mac only, until you record and send it.")
+        self.assertEqual(self.sb.read("blueprint/notes/overview.md"), "")
+
+    def test_where_the_import_line_goes(self):
+        w = panel.App._with_import
+        self.assertEqual(w("import A\n", "import B"), "import A\nimport B\n")
+        self.assertEqual(w("import A", "import B"), "import A\nimport B\n")
+        self.assertEqual(w("", "import B"), "import B\n")
+        self.assertEqual(w("theorem t : True := trivial\n", "import B"), "import B\ntheorem t : True := trivial\n")
+        self.assertEqual(w("import A\nimport C\n\nnamespace X\nend X\n", "import B"), "import A\nimport C\nimport B\n\nnamespace X\nend X\n")
+        # a comment before the imports stays before them; an import inside a comment is no import
+        self.assertEqual(w("/- The main file. -/\nimport A\n\n-- import Old\ndef x := 1\n", "import B"),
+                         "/- The main file. -/\nimport A\nimport B\n\n-- import Old\ndef x := 1\n")
+        self.assertEqual(w("/-\nimport Old\n-/\nimport A\n/- import Older -/\n", "import B"), "/-\nimport Old\n-/\nimport A\nimport B\n/- import Older -/\n")
+        self.assertEqual(w("/- a /- nested -/ import No -/\n", "import B"), "import B\n/- a /- nested -/ import No -/\n")
+        # the line ends of the file are kept
+        self.assertEqual(w("import A\r\nimport C\r\n", "import B"), "import A\r\nimport C\r\nimport B\r\n")
+
+    def test_nothing_is_ever_written_over(self):
+        with self.assertRaises(FileExistsError):
+            self.app._make("Preview.lean", "gone")
+        self.assertEqual(self.sb.read("Preview.lean"), "import Preview.LeftGroup\n")
+        # a file that appears between the look and the making is left as it is, and no import is added
+        real = self.app.new_file_plan
+
+        def late(path):
+            p = real(path)
+            self.sb.write("Preview/Late.lean", "-- made by another program\n")
+            return p
+        self.app.new_file_plan = late
+        r = self.app.do_action({"name": "newfile", "path": "Preview/Late.lean"})
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["summary"].startswith("No file was made"), r["summary"])
+        self.assertEqual(self.sb.read("Preview/Late.lean"), "-- made by another program\n")
+        self.assertEqual(self.sb.read("Preview.lean"), "import Preview.LeftGroup\n")
+
+    def test_no_file_is_made_while_git_is_in_a_state_the_panel_does_not_handle(self):
+        sh(["git", "checkout", "-q", "--detach"], self.sb.work)
+        for body in ({"name": "newfile", "path": "Preview/X.lean"}, {"name": "logtoday"}):
+            r = self.app.do_action(body)
+            self.assertFalse(r["ok"], body)
+            self.assertIn("not on any branch", r["summary"])
+        self.assertFalse(self.there("Preview/X.lean"))
+        self.assertEqual(sh(["git", "status", "--porcelain"], self.sb.work), "")
+
+    def test_todays_log(self):
+        name = "log/%s-larry.md" % self.day
+        p = self.app.log_today_plan()
+        self.assertEqual(p, {"path": name, "exists": False, "problem": None, "day": self.day, "who": "Larry"})
+        r = self.app.do_action({"name": "logtoday"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertEqual(r["summary"], "Made today's log, %s. It is on your Mac only, until you record and send it." % name)
+        self.assertEqual((r["open"], r["at_end"], r["files_changed"]), (name, True, True))
+        self.assertEqual(self.sb.read(name), "# %s, Larry\n\n" % self.day)
+        self.assertEqual(r["state"]["activity"][-1]["label"], "Today's log")
+        # asked again, it is the same file, and nothing in it is touched
+        self.sb.write(name, "# %s, Larry\n\nA first paragraph.\n" % self.day)
+        self.assertEqual(self.app.log_today_plan()["exists"], True)
+        r = self.app.do_action({"name": "logtoday"})
+        self.assertEqual((r["ok"], r["summary"], r["open"]), (True, "Today's log is %s." % name, name))
+        self.assertNotIn("files_changed", r)
+        self.assertEqual(self.sb.read(name), "# %s, Larry\n\nA first paragraph.\n" % self.day)
+        # a log written with other capitals is the same log on a Mac
+        os.rename(os.path.join(self.sb.work, name), os.path.join(self.sb.work, "log", "%s-Larry.md.tmp" % self.day))
+        os.rename(os.path.join(self.sb.work, "log", "%s-Larry.md.tmp" % self.day), os.path.join(self.sb.work, "log", "%s-Larry.md" % self.day))
+        p = self.app.log_today_plan()
+        self.assertEqual((p["path"], p["exists"]), ("log/%s-Larry.md" % self.day, True))
+
+    def test_the_name_of_the_log_is_in_plain_letters(self):
+        for person, tail, who in (("José María Pérez", "-jose", "José"), ("O'Brien", "-o-brien", "O'Brien"), ("  Émile  Borel", "-emile", "Émile"),
+                                  ("李 雷", "", "李"), ("Pat Example", "-pat", "Pat")):
+            sh(["git", "config", "user.name", person], self.sb.work)
+            self.app.git.identity(refresh=True)
+            p = self.app.log_today_plan()
+            self.assertEqual((p["path"], p["who"], p["problem"]), ("log/%s%s.md" % (self.day, tail), who, None), person)
+        sh(["git", "config", "user.name", "José María Pérez"], self.sb.work)
+        self.app.git.identity(refresh=True)
+        r = self.app.do_action({"name": "logtoday"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertEqual(self.sb.read("log/%s-jose.md" % self.day), "# %s, José\n\n" % self.day)
+
+    def test_no_log_folder_yet(self):
+        shutil.rmtree(os.path.join(self.sb.work, "log"))
+        r = self.app.do_action({"name": "logtoday"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertTrue(self.there("log/%s-larry.md" % self.day))
+
+    def test_one_name_in_two_branches(self):
+        name = "log/%s-larry.md" % self.day
+        self.assertEqual(self.app.git.elsewhere(name), [])
+        # someone, or Claude in a session, has sent today's log in a branch of its own
+        self.sb.other_commit(name, "# %s, Larry: a session\n" % self.day, "The log of a session", branch="side", new_branch=True)
+        self.assertEqual(self.app.git.elsewhere(name), [])                       # this Mac has not looked yet
+        sh(["git", "fetch", "-q", "origin"], self.sb.work)
+        self.assertEqual(self.app.git.elsewhere(name), [{"name": "side", "here": False}])
+        self.assertEqual(self.app.git.elsewhere("log/another.md"), [])
+        p = self.app.log_today_plan()
+        self.assertEqual((p["path"], p["exists"]), (name, False))
+        self.assertEqual(p["problem"], "Today's log, %s, is already in the branch side, and this branch does not have that branch's changes yet. "
+                         "A second file of the same name would clash with it when both branches go into main. "
+                         "To add to that log, open the branch side from the Branch menu." % name)
+        r = self.app.do_action({"name": "logtoday"})
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["summary"].startswith("No log file was made. Today's log, %s, is already in the branch side" % name), r["summary"])
+        self.assertFalse(self.there(name))
+        # in that branch it is simply today's log
+        sh(["git", "checkout", "-q", "side"], self.sb.work)
+        self.assertEqual(self.app.log_today_plan()["exists"], True)
+        sh(["git", "checkout", "-q", "main"], self.sb.work)
+        self.assertEqual(self.app.git.elsewhere(name), [{"name": "side", "here": False}])      # on this Mac and on GitHub: named once
+        # New file … leaves the choice to the person, and says what would follow
+        p = self.plan(name)
+        self.assertTrue(p["ok"])
+        self.assertEqual(p["caution"], "Take care: the branch side already holds a file of this name, and this branch does not have that "
+                         "branch's changes yet. Two files of one name, made apart, clash when both branches go into main.")
+        self.assertIsNone(self.plan("log/another.md")["caution"])
+        r = self.app.do_action({"name": "newfile", "path": name})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertTrue(r["summary"].endswith(p["caution"]), r["summary"])
+        self.assertTrue(r["stays"])
+
+    def test_the_same_branch_is_ahead_on_github(self):
+        name = "log/%s-larry.md" % self.day
+        self.sb.other_commit(name, "# %s, Larry: a session\n" % self.day, "The log of a session", branch="main")
+        self.sb.other_commit("Preview/New.lean", "-- new\n", "A new file", branch="main")
+        sh(["git", "fetch", "-q", "origin"], self.sb.work)
+        self.assertEqual(self.app.git.elsewhere(name), [{"name": "main", "here": True}])
+        p = self.app.log_today_plan()
+        self.assertEqual(p["problem"], "Today's log, %s, is already on GitHub in this branch. Click Get latest to bring it to your Mac, "
+                         "then click Today's log again." % name)
+        self.assertFalse(self.app.do_action({"name": "logtoday"})["ok"])
+        self.assertIn("on GitHub this branch already holds a file of this name. Click Get latest first", self.plan("Preview/New.lean")["caution"])
+        r = self.app.do_action({"name": "get"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertEqual(self.app.git.elsewhere(name), [])
+        p = self.app.log_today_plan()
+        self.assertEqual((p["exists"], p["problem"]), (True, None))
+        self.assertEqual(self.plan("Preview/New.lean")["problem"], "Preview/New.lean is already there.")
+
+    def test_a_branch_that_is_already_in_this_one_is_no_clash(self):
+        # a file that was recorded in a branch, came into main, and was then taken out again
+        sh(["git", "checkout", "-q", "-b", "mine"], self.sb.work)
+        self.sb.write("notes.md", "a note\n")
+        sh(["git", "add", "-A"], self.sb.work)
+        sh(["git", "commit", "-q", "-m", "A note"], self.sb.work)
+        sh(["git", "checkout", "-q", "main"], self.sb.work)
+        self.assertEqual(self.app.git.elsewhere("notes.md"), [{"name": "mine", "here": False}])
+        self.assertEqual(self.app.git.elsewhere("Preview/LeftGroup.lean"), [{"name": "mine", "here": False}])
+        sh(["git", "merge", "-q", "--no-ff", "-m", "Merge mine", "mine"], self.sb.work)
+        sh(["git", "rm", "-q", "notes.md"], self.sb.work)
+        sh(["git", "commit", "-q", "-m", "Take the note out"], self.sb.work)
+        self.assertEqual(self.app.git.elsewhere("notes.md"), [])
+        self.assertIsNone(self.plan("notes.md")["caution"])
+
+
+class AnswerTests(unittest.TestCase):
+    def test_the_three_shapes_of_an_answer_from_lean(self):
+        said = panel.Lean._said
+        self.assertEqual(said({"contents": {"kind": "markdown", "value": "x : G"}}), "x : G")
+        self.assertEqual(said({"contents": "plain words"}), "plain words")
+        self.assertEqual(said({"contents": [{"language": "lean", "value": "G"}, "words", {"value": "more"}, 7]}), "```lean\nG\n```\n\nwords\n\nmore")
+        for nothing in (None, {}, [], "text", {"contents": None}, {"contents": 3}, {"contents": {"value": 3}}, {"contents": []}):
+            self.assertEqual(said(nothing), "", nothing)
+
+    def test_no_lean_running_means_ask_again(self):
+        sb = Sandbox(with_project=False)
+        app = panel.App(sb.work)
+        try:
+            self.assertEqual(app.lean.about("notes.md", 1, 0, 0), {"stale": True})
+            self.assertIsNone(app.lean.client)                 # and the question did not start Lean
+        finally:
+            app.shutdown()
+            sb.close()
 
 
 @unittest.skipUnless(os.name == "posix", "the stand-ins are shell scripts")
@@ -2103,6 +2428,23 @@ class WebTests(unittest.TestCase):
         for word in ("Lean panel report", "Branch main", "git status --short --branch", "Recent actions"):
             self.assertIn(word, r["report"])
 
+    def test_the_routes_of_version_0_9_3(self):
+        code, p = self.call("/api/newfile/plan?path=" + urllib.parse.quote("Preview/RightGroup.lean"))
+        self.assertEqual((code, p["ok"], p["imports"]), (200, True, {"file": "Preview.lean", "line": "import Preview.RightGroup"}))
+        code, p = self.call("/api/newfile/plan")
+        self.assertEqual((code, p["ok"], p["unfinished"]), (200, False, True))
+        code, p = self.call("/api/log/today")
+        self.assertEqual((code, p["exists"], p["path"]), (200, False, "log/%s-larry.md" % time.strftime("%Y-%m-%d")))
+        self.assertEqual(self.call("/api/newfile/plan?path=x.md", key=False)[0], 403)
+        # the place of the cursor is two whole numbers
+        for body in ({"path": "Preview.lean", "version": 1, "line": "3", "col": 0}, {"path": "Preview.lean", "version": 1, "line": 1},
+                     {"path": "Preview.lean", "version": 1, "line": True, "col": 0}, {"path": "Preview.lean", "version": 1, "line": 1.5, "col": 0}):
+            self.assertEqual(self.call("/api/lean/about", body)[0], 400, body)
+        self.assertEqual(self.call("/api/lean/about", {"path": "Preview.lean", "version": 1, "line": 0, "col": 0}, key=False)[0], 403)
+        # Lean has not been shown the file: the page is told to ask again, and Lean is not started for it
+        code, r = self.call("/api/lean/about", {"path": "Preview.lean", "version": 1, "line": 0, "col": 0})
+        self.assertEqual((code, r), (200, {"stale": True}))
+
 
 LAB = """namespace Lab
 
@@ -2260,6 +2602,49 @@ class LeanTests(unittest.TestCase):
     def test_file_that_imports_another(self):
         r = self.check("Preview.lean", self.sb.read("Preview.lean"))
         self.assertEqual([m for m in r["messages"] if m["severity"] == 1], [])
+
+    def test_what_lean_says_about_a_place(self):
+        path = "Preview/LeftGroup.lean"
+        text = self.sb.read(path)
+        lines = text.split("\n")
+        self.check(path, text, line=50)
+        v = LeanTests.version
+
+        def about(line1, needle, off=0):
+            return self.app.lean.about(path, v, line1 - 1, lines[line1 - 1].index(needle) + off)
+        # a name: its statement and the comment written above it
+        a = about(51, "idempotent_eq_e", 4)
+        self.assertTrue(a["text"].startswith("```lean\nPreview.idempotent_eq_e.{u} {G : Type u} [Op G]"), a)
+        self.assertIn("(hx : x ⊗ x = x) : x = e", a["text"])
+        self.assertIn("Lemma 1.", a["text"])
+        self.assertFalse(a["cut"])
+        col = lines[50].index("idempotent_eq_e")
+        self.assertEqual(a["range"], {"line": 50, "col": col, "end_line": 50, "end_col": col + len("idempotent_eq_e")})
+        # a tactic: Lean's description; a sign: the type of the expression around it
+        self.assertIn("tries to match the current goal against the conclusion", about(51, "apply", 1)["text"])
+        t = about(52, "⊗")
+        self.assertTrue(t["text"].startswith("```lean\nG\n```"), t)
+        self.assertEqual((t["range"]["line"], lines[51][t["range"]["col"]:t["range"]["end_col"]]), (51, "g ⊗ g'"))
+        # a place Lean says nothing about
+        self.assertEqual(about(43, "theorem", 2), {"none": True})
+        self.assertEqual(self.app.lean.about(path, v, 100000, 0), {"none": True})
+        self.assertEqual(self.app.lean.about(path, v, -1, 0), {"none": True})
+        self.assertEqual(self.app.lean.about(path, v, "50", 0), {"none": True})
+        # a column beyond the end of the line is the end of the line
+        self.assertEqual(self.app.lean.about(path, v, 50, 100000), self.app.lean.about(path, v, 50, len(lines[50])))
+        # asked about another text or another file than Lean has, the answer is: ask again
+        self.assertEqual(self.app.lean.about(path, v + 1, 50, col), {"stale": True})
+        self.assertEqual(self.app.lean.about("Preview.lean", v, 0, 0), {"stale": True})
+        # a very long description is cut, and says so
+        old = panel.Lean.ABOUT_MAX
+        try:
+            panel.Lean.ABOUT_MAX = 40
+            a = about(51, "idempotent_eq_e", 4)
+            self.assertEqual((len(a["text"]), a["cut"]), (40, True))
+        finally:
+            panel.Lean.ABOUT_MAX = old
+        # the lines the panel adds below the text are no part of what is shown
+        self.assertNotIn("#print axioms", str(self.app.lean.about(path, v, len(lines) - 1, 0)))
 
     def test_change_in_an_imported_file_is_seen(self):
         # A file that uses a theorem of another file.  The other file then changes on disk,

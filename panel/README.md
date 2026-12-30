@@ -1,6 +1,6 @@
 # Lean panel
 
-One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.9.2, 29 December 2026. Written by Claude at Larry's request.
+One page in your browser that shows the state of this project and runs the usual Git and Lean commands for you. Version 0.9.3, 29 December 2026. Written by Claude at Larry's request.
 
 It is a second, narrower front panel over the same two programs that VS Code drives: Git, which talks to GitHub, and Lean. VS Code does not need to be open. Close a file in VS Code before you edit it in the panel, so that two editors do not hold different versions.
 
@@ -28,10 +28,10 @@ If macOS asks whether `python3` may accept incoming network connections, either 
 
 - **Top row.** The project, the branch you are on, and five boxes: what is waiting on your Mac, what is new on GitHub, GitHub's last rebuild of this branch, the pull request of this branch, and Lean. A box that reads "Could not look" means that the panel could not reach GitHub, not that there is nothing there. The reason stands in the left column, under **On GitHub**.
 - **Buttons.** The button for the natural next step is coloured.
-- **Left.** The results (theorems, definitions) of the open file with their state, the files, GitHub's side with the work that waits there, and the latest recorded changes.
+- **Left.** The results (theorems, definitions) of the open file with their state, the files with the buttons **New file …** and **Today's log** above them, GitHub's side with the work that waits there, and the latest recorded changes.
 - **Middle.** The file. You can edit Lean files and text files. Lean rechecks as you type, without saving.
-- **Right.** What Lean knows before and after the line the cursor is on, and Lean's messages. **Copy this line for Claude** is explained under "Reading a proof".
-- **Bottom.** The last action, and at the right the version of the panel that is running, for example "Lean panel 0.9 (28 December 2026)". **Show commands** lists every command the panel ran and what it answered. **Sound** and **Notifications** are explained in the next section.
+- **Right.** What Lean knows before and after the line the cursor is on, then **At the cursor**: what Lean says about the name, the tactic or the symbol the cursor is on. Below that, Lean's messages. **Copy this line for Claude** is explained under "Reading a proof", **At the cursor** under "What a name means".
+- **Bottom.** The last action, and at the right the version of the panel that is running, for example "Lean panel 0.9.3 (29 December 2026)". **Show commands** lists every command the panel ran and what it answered. **Sound** and **Notifications** are explained in the next section.
 
 The marks in the list of results:
 
@@ -64,6 +64,8 @@ After **Send to GitHub** the panel asks GitHub about the rebuild every ten secon
 | Get latest | Looks at GitHub and brings new changes of this branch to your Mac. The pull requests and rebuilds are read afresh as well | `git fetch --prune origin`, then `git merge --ff-only` |
 | Check whole project | Lets Lean check every file, as GitHub does after each push | `lake build` |
 | Save (above the file) | Writes your edits to the file | none |
+| New file … (above the list of files) | Makes a new, empty Lean file or text file on your Mac and opens it. For a Lean file it offers to add the line that imports it to the folder's main file | none |
+| Today's log (above the list of files) | Opens your log file for today, `log/DATE-name.md`, with the cursor at its end. Makes the file first if it is not there | none |
 | Record my change | Records the chosen files on your Mac, with your name, the time and a message. Git calls this a commit | `git add`, then `git commit` |
 | Send to GitHub | Copies your recorded changes to GitHub. Git calls this a push | `git push -u origin BRANCH` |
 | Undo my edits | Puts chosen files back as last recorded | `git checkout HEAD -- FILE` |
@@ -90,7 +92,7 @@ Several people, and Claude, each send branches to GitHub. Three things on the pa
 - If `main` and your branch changed the same lines, Git cannot combine them by itself. The panel then withdraws the attempt (`git merge --abort`), leaves everything as it was, and names the file. Bringing the two together by hand is work for VS Code or for Claude.
 - It refuses, and changes nothing, while you have changes that are not recorded, and while GitHub holds changes of your branch that your Mac lacks (press **Get latest** first).
 
-Two people who each add lines at the end of the same file have changed the same place. So keep a log file of your own, by person or by session, and do not add to a shared one from two branches at once.
+Two people who each add lines at the end of the same file have changed the same place. So keep a log file of your own, by person or by session, and do not add to a shared one from two branches at once. **Today's log** opens or makes such a file; see "New files, and today's log".
 
 **Two rebuilds of a pull request.** GitHub rebuilds every change that is sent, as it was sent. For a branch with a pull request it also rebuilds the project as it would be after merging into `main`. The box **GitHub's rebuild** reads "Passed" only when both passed, and the line below says which is meant: "alone and merged into main", or for example "merged into main it fails; alone it passed". Two limits. GitHub makes the merged rebuild when the pull request is opened and at each later **Send to GitHub**, not when `main` moves on afterwards. And when `main` and the branch changed the same lines, GitHub makes no merged rebuild at all; the pull request's page then says that the branch has conflicts.
 
@@ -162,6 +164,39 @@ Click a line of a proof. The right column shows what is known and what remains t
 
 **Copy this line for Claude**, above that column, puts on the clipboard what a question about a line needs: the file and line, the lines of the result around it, what Lean knows before and after the line, Lean's messages about those lines, and whether the text is on GitHub yet or only on your Mac. Paste it into your chat and add your question. For a file that is not a Lean file it copies the lines alone.
 
+## What a name means
+
+Click on a word of a Lean file, or move the cursor there with the arrow keys. Under **At the cursor**, in the right column, the panel shows what Lean itself says about that place. A click on a result in the list at the left puts the cursor on that result's name, so its whole statement appears there, with the variables that the file declares further up.
+
+- **A name**: a theorem, a definition or a hypothesis, from this project, from Lean or from Mathlib. The panel shows its statement, then the comment that its author wrote above it, then for a name from a library the file that states it, in Lean's words (for example "import Mathlib.Combinatorics.SimpleGraph.DegreeSum"). A long statement is set with one hypothesis to a line and the conclusion in bold; only the line breaks are the panel's.
+- **A tactic or a keyword**, such as `apply`, `rw`, `calc` or `sorry`: Lean's description of it. A word inside a tactic, such as `only` in `simp only [h]`, shows the tactic it belongs to.
+- **A symbol**, such as `⊗`, `∑` or `¬`: the expression it stands in and the type of that expression. Where Lean has a description of the notation, that follows.
+
+This is the answer an editor shows when the mouse rests on a word, as VS Code does; the panel reads it at the cursor. Lean answers for the text as it stands in the editor, saved or not, so after typing the answer comes when Lean has read the new text.
+
+Inside a comment and on an empty line the panel does not ask. For some other places, such as the word `theorem`, Lean has nothing to say, and the panel says so. The answer is shown as text; a link in it opens in another tab, and only an address that begins with `https`.
+
+## New files, and today's log
+
+**New file …**, above the list of files, asks for a folder and a name, for example `Preview/RightGroup.lean`. It makes the file on your Mac, empty, and opens it. While you type the name, the box says what would be made, or why the name will not do.
+
+- The name ends in `.lean`, `.md` or `.txt`. Folders that are not there yet are made with it.
+- **A Lean file.** Lean reads the place as the file's name: `Preview/RightGroup.lean` is `Preview.RightGroup`. So each folder and the name itself begin with a letter and hold only letters, digits, `_` and `'`.
+- **The import line.** **Check whole project** and GitHub's rebuild read a Lean file only if another file imports it. Where the folder has a main file (`Preview.lean` for the folder `Preview`), the box offers to add the line `import Preview.RightGroup` there, below the imports it has. The offer is ticked. The band then names both files, and **Record my change** offers both.
+- **Nothing is written over.** A name that is taken is refused, whatever its capitals (a Mac does not tell `Preview` from `preview`). So are a place that the project's file `.gitignore` tells Git to leave alone, the folder `panel`, a name that begins with a dot, and any place outside the project.
+- The file is on your Mac only. It reaches GitHub like every other change, with **Record my change** and **Send to GitHub**.
+- **A file made by mistake.** The panel does not delete files. Move the file to the Trash in the Finder. If a line was added to the main file, delete that line there, or put the main file back with **Undo my edits**.
+
+**Today's log**, beside it, opens your log file for today with the cursor at its end. The file is `log/DATE-name.md`, for example `log/2026-12-29-larry.md`: the date, and the first word of the name that Git has for you, in small plain letters. If the file is not there yet, the panel makes it with the heading `# 2026-12-29, Larry` and says so in the band.
+
+**One name in two branches.** Two branches that each make a file of the same name clash when both go into `main`, and Git cannot settle that by itself. With a log it happens easily: Claude writes the log of a session in one branch, and you begin today's log in another. So before it makes a file, the panel looks at the branches it knows, on your Mac and on GitHub as of its last look there.
+
+- If one of them holds a file of that name, and the branch you are on does not have that branch's changes yet, **Today's log** makes nothing and names the branch. Open that branch from the Branch menu to add to its log.
+- **New file …** shows the same caution in its box and leaves the choice to you.
+- If it is your own branch that holds the file on GitHub, the panel says to click **Get latest** first.
+
+The panel cannot know of a file that someone has made and not yet sent.
+
 ## Typing symbols
 
 As in VS Code: type a backslash and a name. `\otimes` gives ⊗, `\to` and a space give →, `\<>` gives ⟨⟩. Tab completes a name. When the cursor is beside a symbol, the line above the file says how that symbol is typed.
@@ -171,20 +206,21 @@ As in VS Code: type a backslash and a name. `\otimes` gives ⊗, `\to` and a spa
 - It never adds a change of yours to `main`. On `main`, **Record my change** asks for the name of a new branch, and **Send to GitHub** refuses. (**Bring main into this branch** goes the other way: it changes your branch, never `main`.)
 - It never merges a pull request. That stays on GitHub's page, as your joint decision.
 - It never deletes a file or a branch.
+- It makes a file only when you ask for one (**New file …**, **Today's log**), and it never writes over a file that is there.
 - It never stores or shows your GitHub token, and never puts it on a command line, into a file or into a report. Git keeps it in the keychain, as before. Since version 0.9.2 the panel asks Git for it each time it reads GitHub's pull requests and rebuilds, hands it to GitHub (`api.github.com`, nowhere else) with that reading, and forgets it. Up to version 0.9.1 it never read the token at all.
 - It listens only on this computer (address `127.0.0.1`), and each start makes a new key that the page must present.
-- It changes things only through the commands in the table above and `git rebase`, and it withdraws a failed attempt with `git rebase --abort` or `git merge --abort`. To read the state it also runs Git's reading commands (`git status`, `git log`, `git diff`, `git for-each-ref`, `git ls-files`, `git rev-parse`, `git rev-list`, `git config --get`), Lean's own server (`lake serve`), `git credential fill` to ask Git for the token, and `curl` for GitHub's account of pull requests and rebuilds.
+- It changes things only through the commands in the table above and `git rebase`, and it withdraws a failed attempt with `git rebase --abort` or `git merge --abort`. To read the state it also runs Git's reading commands (`git status`, `git log`, `git diff`, `git for-each-ref`, `git ls-files`, `git rev-parse`, `git rev-list`, `git symbolic-ref`, `git check-ignore`, `git cat-file`, `git config --get`), Lean's own server (`lake serve`), `git credential fill` to ask Git for the token, and `curl` for GitHub's account of pull requests and rebuilds.
 
 When Git is in a state the panel does not know (a half-finished merge, a conflict, no branch), every button refuses and the page says so. Press **Copy report for Claude** and paste the report into your chat.
 
 ## Limits of this version
 
-- Lean's display is plain text: no hovering over a name, no completion of names.
+- What Lean says about a name is shown for the place of the cursor (see "What a name means"). There is no completion of the names of theorems, and no jump to the place where a name is defined.
 - Pull requests and rebuild results come from GitHub's public information, which the panel reads with the program `curl` from `api.github.com`. Git itself uses another address, `github.com`. A firewall can therefore let one through and stop the other: allow `curl` to reach `api.github.com`. For a private repository they are shown only with a sign-in whose token reaches the repository. Without a sign-in GitHub limits these readings to 60 an hour for each internet address (see **How often the panel reads GitHub**); on a network shared with many people the hour's readings can then be used up by others, and the panel can only wait.
 - The panel cannot tell a complete set of Mathlib's compiled files from one that another program left half unpacked. It knows of a fetch that it began itself and that did not finish.
 - Notifications depend on the browser and on macOS allowing them; the panel can only ask.
-- New files cannot be created in the panel.
-- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Also with two projects that use Mathlib (Lean 4.35.0 and 4.37.0-rc2). On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. On 23 December 2026 it was started, from inside the project, on a Mac with an Apple chip. On 24 and 25 December 2026 it went through Save, Record and Send, and through a trial with a project that uses Mathlib, on that Mac and on a second Intel Mac (macOS Sonoma, Firefox). The signals for waits and Fetch Mathlib (version 0.6) were tested on Linux with Chrome, the fetch also against Mathlib's own server. On 26 December 2026 they were tried on the Mac with the Apple chip, in Firefox: Lean's waits, Fetch Mathlib and the tab's title. The signal for GitHub's rebuild has not been seen on a Mac yet. Version 0.7 (the sound, and corrections to the waits) and version 0.8 (the version on the page) were tested on Linux with Chrome; the sound was also heard on two Macs, in Firefox. Version 0.9 (the work that waits, bringing `main` into a branch, the two rebuilds, Copy this line for Claude) was tested on Linux with Chrome against a stand-in for GitHub. On 29 December 2026 it ran on a Mac: the work that waits and bringing `main` into a branch were seen there, and GitHub's limit was met. Version 0.9.1 (fewer readings of GitHub's public information, and GitHub's own time when none are left) was tested on Linux with Chrome against a stand-in that keeps GitHub's count. On 29 December 2026 it ran on a Mac with an Apple chip: a Send with its rebuild followed to the end, a pull request, and the report; GitHub's limit was not met with it. Version 0.9.2 (signed readings) was tested on Linux with a made-up token that Git kept in a file, against the stand-in; it has not run on a Mac yet, and the keychain of a Mac was not part of any test. Not yet tried in Safari.
+- The panel makes new files. It does not rename, move or delete files; do that in the Finder.
+- Tested on Linux with Chrome and with Python 3.8, 3.9 and 3.13. Also with two projects that use Mathlib (Lean 4.35.0 and 4.37.0-rc2). On 20 December 2026 it ran on an Intel Mac with macOS Sonoma, in Firefox: reading, editing, Save, Record and Send. On 23 December 2026 it was started, from inside the project, on a Mac with an Apple chip. On 24 and 25 December 2026 it went through Save, Record and Send, and through a trial with a project that uses Mathlib, on that Mac and on a second Intel Mac (macOS Sonoma, Firefox). The signals for waits and Fetch Mathlib (version 0.6) were tested on Linux with Chrome, the fetch also against Mathlib's own server. On 26 December 2026 they were tried on the Mac with the Apple chip, in Firefox: Lean's waits, Fetch Mathlib and the tab's title. The signal for GitHub's rebuild has not been seen on a Mac yet. Version 0.7 (the sound, and corrections to the waits) and version 0.8 (the version on the page) were tested on Linux with Chrome; the sound was also heard on two Macs, in Firefox. Version 0.9 (the work that waits, bringing `main` into a branch, the two rebuilds, Copy this line for Claude) was tested on Linux with Chrome against a stand-in for GitHub. On 29 December 2026 it ran on a Mac: the work that waits and bringing `main` into a branch were seen there, and GitHub's limit was met. Version 0.9.1 (fewer readings of GitHub's public information, and GitHub's own time when none are left) was tested on Linux with Chrome against a stand-in that keeps GitHub's count. On 29 December 2026 it ran on a Mac with an Apple chip: a Send with its rebuild followed to the end, a pull request, and the report; GitHub's limit was not met with it. Version 0.9.2 (signed readings) was tested on Linux with a made-up token that Git kept in a file, against the stand-in. On 29 December 2026 it ran on the Mac with the Apple chip, in Firefox, with the token from the keychain: all 36 readings of twelve minutes were signed, GitHub counted 11 of them, and a Send, a pull request and a merge were each followed to the end of GitHub's rebuild. Version 0.9.3 (what Lean says at the cursor, new files, today's log) was tested on Linux with Chrome, the first also in a project that uses Mathlib (Lean 4.37.0-rc2); it has not run on a Mac yet. Not yet tried in Safari.
 
 ## For whoever maintains it
 
@@ -192,6 +228,8 @@ When Git is in a state the panel does not know (a half-finished merge, a conflic
 - `page/` is the page. `page/editor.bundle.js` is built from `src/editor-entry.js`; see `src/README.md`.
 - The rules for reading GitHub's public information are the numbers `GH_IDLE` and its neighbours in `panel.py`, above the class `GitHub`, and the methods `_gh_due` and `_gh_watched` of the class `App`. Their tests are the class `ReadingTests`.
 - The token is handled in three places only: `GitHub._token` asks Git for it (with `git credential fill`, put as Git puts the question to itself: for `github.com`, with the project's path and, if the project's address names a person, for that person), `GitHub.refresh` holds it for the one or two readings of a look, and `GitHub._get` hands it to `curl` on standard input. `GitHub.may_sign` decides where it may go. Of a token that GitHub refused, a one-way digest is kept in memory so that it is not offered again; nothing else of a token outlasts the look. Their tests are the class `SignedTests`, which uses a made-up token and makes Git forget every credential helper of the computer first.
+- What Lean says at the cursor: `Lean.about` puts the question `textDocument/hover` to Lean's server for the open file and passes on Lean's answer, which is Markdown. The page (`runAbout`, `renderAbout`, `mdBlocks`, `mdInline` in `page/app.js`) draws the small part of Markdown that Lean uses, as text; it never gives a text to the browser to read as a page. `flowSignature` moves line breaks only. Their tests are `LeanTests.test_what_lean_says_about_a_place`, the class `AnswerTests` and `PageTests.test_what_lean_and_git_say_is_drawn_as_text`.
+- New files: `App.new_file_plan` holds every rule for a name and is the only judge; the box shows its words. `App.new_file` and `App.log_today` make a file with exclusive creation, so nothing is written over, and the import line goes where `App._with_import` puts it. `Git.elsewhere` finds the branches that hold a name and whose changes the open branch lacks. Their tests are the class `NewFileTests`.
 - `tests/test_panel.py` runs the program against a stand-in for GitHub: `python3 panel/tests/test_panel.py`. The Lean tests need `lake` on the PATH. The tests of Fetch Mathlib use stand-ins for `lake` and `curl` and download nothing.
 - While it fetches Mathlib's compiled files the panel keeps a note, `.lake/panel-mathlib-fetch`, in the project. A note that is still there when no fetch runs means that a fetch was cut short. Whether Mathlib's files are there is judged by the folder `Mathlib` (or the file `Mathlib.olean`) under `.lake/packages/mathlib/.lake/build/lib`, not by that folder being non-empty: the fetching program is compiled into it first.
 

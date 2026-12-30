@@ -31,7 +31,7 @@ import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.9.3 (29 December 2026)"
+VERSION = "0.9.4 (30 December 2026)"
 PROGRAM = os.path.abspath(__file__)
 HERE = os.path.dirname(PROGRAM)
 PAGE_DIR = os.path.join(HERE, "page")
@@ -2050,6 +2050,1273 @@ class GitHub:
 
 
 # --------------------------------------------------------------------------
+# The review: what the project states, and what a branch changes
+# --------------------------------------------------------------------------
+#
+# Lean checks proofs.  Whether a statement says what was meant, only a person can check.  The review
+# puts in one place what a person has to read before a branch goes into main: the statements and
+# definitions the branch adds or changes, the proofs that are missing, the axioms, and every result
+# of the project as Lean reads it.
+#
+# The facts come from Lean itself.  After the check of the whole project the panel runs a small Lean
+# program (REVIEW_LEAN, below) that reads the compiled project and prints one line for each thing
+# the project's own files declare.  Nothing is taken from a reading of the source by the panel,
+# except where a result stands in its file and which lines changed.
+#
+# To compare with main, the panel keeps what Lean printed for a state of the files (a listing) under
+# the name of that state.  When the listing of the point where the branch left main is there, the
+# comparison is of Lean's terms, and so exact.  When it is not, the comparison is of the text, and
+# the page says so.
+
+REVIEW_FORMAT = 1
+REVIEW_KEEP = 30                # listings kept for a project; the oldest go first
+
+NOTATION_KW = ("notation", "notation3", "infixl", "infixr", "infix", "prefix", "postfix", "macro", "macro_rules",
+               "syntax", "elab", "elab_rules", "declare_syntax_cat", "binder_predicate")
+DEF_LIKE = ("definition", "instance", "opaque")
+KIND_ORDER = ("class", "structure", "inductive", "instance", "definition", "theorem", "axiom", "opaque", "constructor")
+SETTINGS_FILES = ("lakefile.toml", "lakefile.lean", "lake-manifest.json", "lean-toolchain")
+
+REVIEW_LEAN = r'''import Lean
+--IMPORTS--
+
+/-! Written by the Lean panel for a review.  It lists what the project's own files declare,
+as Lean holds it after the check of the whole project.  It changes nothing. -/
+
+open Lean Meta
+
+namespace PanelReview
+
+def mine : Array String := #[--MODULES--]
+
+def str (n : Name) : String := n.toString (escape := false)
+
+def moduleOf (env : Environment) (n : Name) : Option String := do
+  let idx ← env.getModuleIdxFor? n
+  let m ← env.header.moduleNames[idx.toNat]?
+  let s := str m
+  if mine.contains s then some s else none
+
+def kindOf (env : Environment) (c : ConstantInfo) : String :=
+  match c with
+  | .axiomInfo _  => "axiom"
+  | .thmInfo _    => "theorem"
+  | .opaqueInfo _ => "opaque"
+  | .quotInfo _   => "quot"
+  | .ctorInfo _   => "constructor"
+  | .recInfo _    => "recursor"
+  | .inductInfo _ => if isClass env c.name then "class" else if isStructure env c.name then "structure" else "inductive"
+  | .defnInfo _   => if Meta.isInstanceCore env c.name then "instance" else "definition"
+
+def safetyOf (c : ConstantInfo) : String :=
+  match c with
+  | .defnInfo v => (match v.safety with | .unsafe => "unsafe" | .partial => "partial" | .safe => "")
+  | .opaqueInfo v => if v.isUnsafe then "unsafe" else ""
+  | .axiomInfo v => if v.isUnsafe then "unsafe" else ""
+  | _ => ""
+
+def usesIn (env : Environment) (e : Expr) : Array String :=
+  e.getUsedConstants.filterMap fun d => (moduleOf env d).map fun _ => str d
+
+def one (c : ConstantInfo) (m : String) : MetaM Json := do
+  let env ← getEnv
+  let n := c.name
+  -- (a name that a file keeps to itself carries a mark in front; a person reads it without)
+  let user := (privateToUserName? n).getD n
+  let kind := kindOf env c
+  let rng ← findDeclarationRanges? n
+  let doc ← try findDocString? env n catch _ => pure none
+  let sig ← try
+      let f ← withTheReader Core.Context (fun ctx => { ctx with currNamespace := n.getPrefix, openDecls := [] })
+        (PrettyPrinter.ppSignature n)
+      pure (f.fmt.pretty 1000000)
+    catch _ => pure ""
+  let wantsAxioms := kind == "theorem" || kind == "definition" || kind == "instance" || kind == "axiom" || kind == "opaque"
+  let ax ← if wantsAxioms then (try (do let a ← collectAxioms n; pure (some (a.map str))) catch _ => pure none) else pure (some #[])
+  let val? : Option Expr := match c with
+    | .defnInfo v => some v.value
+    | .opaqueInfo v => some v.value
+    | _ => none
+  let proof? : Option Expr := match c with
+    | .thmInfo v => some v.value
+    | _ => none
+  let body? : Option Expr := match val? with | some v => some v | none => proof?
+  let direct := (c.type.getUsedConstants.contains ``sorryAx) || ((body?.map fun v => v.getUsedConstants.contains ``sorryAx).getD false)
+  let ctors : Array String := match c with
+    | .inductInfo v => (v.ctors.map str).toArray
+    | _ => #[]
+  let cut (s : String) : String := if s.length > 400000 then s!"(a text of {s.length} characters)" else s
+  return Json.mkObj [
+    ("name", toJson (str n)),
+    ("user", toJson (str user)),
+    ("private", toJson (isPrivateName n)),
+    ("module", toJson m),
+    ("kind", toJson kind),
+    ("safety", toJson (safetyOf c)),
+    ("proj", toJson (env.isProjectionFn n)),
+    ("internal", toJson (user.isInternalDetail || isAuxRecursor env n || isNoConfusion env n)),
+    ("th", toJson (toString c.type.hash)),
+    ("ts", toJson (cut c.type.dbgToString)),
+    ("vh", toJson ((val?.map fun v => toString v.hash).getD "")),
+    ("vs", toJson ((val?.map fun v => cut v.dbgToString).getD "")),
+    ("tu", toJson (usesIn env c.type)),
+    ("vu", toJson ((val?.map (usesIn env)).getD #[])),
+    ("pu", toJson ((proof?.map (usesIn env)).getD #[])),
+    ("sorry", toJson direct),
+    ("ctors", toJson ctors),
+    ("sig", toJson sig),
+    ("doc", toJson (doc.getD "")),
+    ("axioms", match ax with | some a => toJson a | none => Json.null),
+    ("range", match rng with
+      | some r => toJson [r.range.pos.line, r.range.pos.column, r.range.endPos.line, r.range.endPos.column,
+                          r.selectionRange.pos.line, r.selectionRange.pos.column,
+                          r.selectionRange.endPos.line, r.selectionRange.endPos.column]
+      | none => Json.null)]
+
+def all : MetaM Unit := do
+  let env ← getEnv
+  IO.println ("PANEL-REVIEW-HEAD " ++ (Json.mkObj [
+    ("lean", toJson Lean.versionString),
+    ("modules", toJson ((env.header.moduleNames.map str).filter mine.contains))]).compress)
+  -- (file by file, from Lean's own record of what each file declares: the libraries are not walked through)
+  let names := env.header.moduleNames
+  for i in [0:names.size] do
+    let m := str names[i]!
+    if mine.contains m then
+      if let some data := env.header.moduleData[i]? then
+        for n in data.constNames do
+          if let some c := env.find? n then
+            let j ← try one c m catch e => pure (Json.mkObj [("name", toJson (str n)), ("module", toJson m),
+                                                             ("failed", toJson (← e.toMessageData.toString))])
+            IO.println ("PANEL-REVIEW-ROW " ++ j.compress)
+  IO.println "PANEL-REVIEW-END"
+
+end PanelReview
+
+#eval PanelReview.all
+'''
+
+_HYGIENE = re.compile(r"\._@\.[^\s()\[\]{},:]*?_hyg\.\d+")
+
+
+def lean_module_text(module):
+    """A module's name as an import line writes it."""
+    return ".".join(p if re.match(r"^[A-Za-z_][A-Za-z0-9_'!?]*$", p) else "«%s»" % p for p in module.split("."))
+
+
+def toml_tables(text):
+    """The plain parts of a TOML file: its top table and each further table, as pairs (name, dict) of
+    strings and lists of strings.  Enough for a lakefile; what it does not understand is left out."""
+    tables = [("", {})]
+    key, buf = None, None
+
+    def value(v):
+        v = v.strip()
+        if v.startswith("["):
+            return [a or b for a, b in re.findall(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'', v)]
+        m = re.match(r'^"((?:[^"\\]|\\.)*)"|^\'([^\']*)\'', v)
+        if m:
+            return m.group(1) if m.group(1) is not None else m.group(2)
+        return v.split("#")[0].strip()
+
+    for raw in text.split("\n"):
+        line = raw.strip()
+        if buf is not None:
+            buf += " " + line
+            if buf.count("[") <= buf.count("]"):
+                tables[-1][1][key] = value(buf)
+                buf = None
+            continue
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^\[\[?\s*([A-Za-z0-9_.\-]+)\s*\]\]?\s*(#.*)?$", line)
+        if m:
+            tables.append((m.group(1), {}))
+            continue
+        m = re.match(r"^([A-Za-z0-9_\-]+)\s*=\s*(.*)$", line)
+        if m:
+            key, v = m.group(1), m.group(2)
+            if v.startswith("[") and v.count("[") > v.count("]"):
+                buf = v
+            else:
+                tables[-1][1][key] = value(v)
+    return tables
+
+
+def lake_layout(root):
+    """What the project's settings say about its Lean files: the libraries (and programs) with
+    their folders and root files, and which of them `lake build` builds.  From lakefile.toml; from
+    lakefile.lean as far as plain patterns go.  {"libs": [{"name", "roots", "src", "default"}], "found": bool}."""
+    libs = []
+
+    def text_of(name):
+        try:
+            with open(os.path.join(root, name), "r", encoding="utf-8") as f:
+                return f.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def clean(d):
+        d = (d or "").strip().replace("\\", "/")
+        while d.startswith("./"):
+            d = d[2:]
+        d = d.strip("/")
+        return "" if d in (".", "") else d
+
+    t = text_of("lakefile.toml")
+    if t is not None:
+        tables = toml_tables(t)
+        top = tables[0][1]
+        defaults = top.get("defaultTargets") if isinstance(top.get("defaultTargets"), list) else []
+        pkg_src = clean(top.get("srcDir") if isinstance(top.get("srcDir"), str) else "")
+        for name, tab in tables[1:]:
+            if name not in ("lean_lib", "lean_exe") or not isinstance(tab.get("name"), str):
+                continue
+            src = clean(tab.get("srcDir") if isinstance(tab.get("srcDir"), str) else "")
+            if name == "lean_exe":           # a program: one root file, named by `root`, else as the program
+                roots = [tab["root"] if isinstance(tab.get("root"), str) and tab["root"] else tab["name"]]
+            else:
+                roots = tab["roots"] if isinstance(tab.get("roots"), list) and tab["roots"] else [tab["name"]]
+            libs.append({"name": tab["name"], "roots": roots, "src": "/".join(x for x in (pkg_src, src) if x), "default": tab["name"] in defaults})
+    else:
+        t = text_of("lakefile.lean")
+        if t is not None:
+            t = re.sub(r"/-.*?-/", " ", t, flags=re.S)
+            t = re.sub(r"--[^\n]*", "", t)
+            pkg = re.search(r"(?m)^package\b[^\n]*(?:\n[ \t]+[^\n]*)*", t)
+            m = re.search(r'srcDir\s*:=\s*"([^"]*)"', pkg.group(0)) if pkg else None
+            pkg_src = clean(m.group(1)) if m else ""
+            for m in re.finditer(r"(?m)^((?:@\[[^\]]*\]\s*)*)lean_(lib|exe)\s+(«[^»]+»|[A-Za-z_][A-Za-z0-9_.]*)([^\n]*(?:\n[ \t]+[^\n]*)*)", t):
+                name = m.group(3).strip("«»")
+                body = m.group(4)
+                s = re.search(r'srcDir\s*:=\s*"([^"]*)"', body)
+                if m.group(2) == "exe":
+                    r = re.search(r"\broot\s*:=\s*`(«[^»]+»|[A-Za-z_][A-Za-z0-9_.]*)", body)
+                    roots = [r.group(1).strip("«»")] if r else []
+                else:
+                    r = re.search(r"roots\s*:=\s*#\[([^\]]*)\]", body)
+                    roots = [x.strip("«»") for x in re.findall(r"`((?:«[^»]+»|[A-Za-z_][A-Za-z0-9_.]*))", r.group(1))] if r else []
+                libs.append({"name": name, "roots": roots or [name], "src": "/".join(x for x in (pkg_src, clean(s.group(1)) if s else "") if x),
+                             "default": "default_target" in m.group(1)})
+    return {"libs": libs, "found": bool(libs)}
+
+
+def parse_hunks(text):
+    """The changed places of one file, from `git diff -U0`: a list of
+    {"old": first line, "old_n": lines, "new": first line, "new_n": lines, "minus": [...], "plus": [...]}.
+    Lines count from 1.  A place where lines were only taken out has new_n 0 and `new` the line before it."""
+    out, cur = [], None
+    for line in text.split("\n"):
+        m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+        if m:
+            cur = {"old": int(m.group(1)), "old_n": int(m.group(2)) if m.group(2) is not None else 1,
+                   "new": int(m.group(3)), "new_n": int(m.group(4)) if m.group(4) is not None else 1, "minus": [], "plus": []}
+            out.append(cur)
+        elif cur is not None and line.startswith("-") and not line.startswith("---"):
+            cur["minus"].append(line[1:])
+        elif cur is not None and line.startswith("+") and not line.startswith("+++"):
+            cur["plus"].append(line[1:])
+        elif cur is not None and line.startswith("\\"):
+            continue
+        elif line.startswith("diff --git"):
+            cur = None
+    return out
+
+
+def statement_end(lines, line0, col0, last0):
+    """Where the statement of a result ends and its proof or body begins: the place of the first
+    `:=` (or `where`, or a line that begins with `|`) that stands outside every bracket, comment
+    and string, looking from (line0, col0) to the line last0.  Lines count from 0.
+    Returns (line, col), or None when there is no such place."""
+    depth, comment = 0, 0
+    opens, closes = "([{⦃⟨", ")]}⦄⟩"
+    for i in range(line0, min(last0, len(lines) - 1) + 1):
+        s = lines[i]
+        j = col0 if i == line0 else 0
+        if not comment and depth == 0 and i > line0 and s.lstrip().startswith("|"):
+            return (i, len(s) - len(s.lstrip()))
+        while j < len(s):
+            two = s[j:j + 2]
+            if comment:
+                if two == "/-":
+                    comment += 1
+                    j += 2
+                elif two == "-/":
+                    comment -= 1
+                    j += 2
+                else:
+                    j += 1
+                continue
+            if two == "--":
+                break
+            if two == "/-":
+                comment += 1
+                j += 2
+                continue
+            c = s[j]
+            if c == '"':
+                j += 1
+                while j < len(s) and s[j] != '"':
+                    j += 2 if s[j] == "\\" else 1
+                j += 1
+                continue
+            if c in opens:
+                depth += 1
+            elif c in closes:
+                depth = max(0, depth - 1)
+            elif depth == 0 and two == ":=":
+                return (i, j)
+            elif depth == 0 and s.startswith("where", j) and (j == 0 or not (s[j - 1].isalnum() or s[j - 1] in "_.'")) \
+                    and (j + 5 >= len(s) or not (s[j + 5].isalnum() or s[j + 5] in "_.'")):
+                return (i, j)
+            j += 1
+    return None
+
+
+def flow_signature(sig):
+    """A statement as Lean prints it, set with one hypothesis to a line and the conclusion last.
+    Only the breaks between words change.  A list of lines."""
+    flat = " ".join(sig.split())
+    parts, depth, cur, colon = [], 0, "", -1
+    for i, ch in enumerate(flat):
+        if colon < 0 and not depth and ch == ":" and flat[i - 1:i] == " " and flat[i + 1:i + 2] == " ":
+            parts.append(cur.strip())
+            cur, colon = "", len(parts)
+            continue
+        if ch in "([{⦃⟨":
+            if colon < 0 and not depth and ch != "⟨" and cur.strip() and cur[-1:].isspace():
+                parts.append(cur.strip())
+                cur = ""
+            depth += 1
+        elif ch in ")]}⦄⟩":
+            depth = max(0, depth - 1)
+        cur += ch
+    if colon < 2 or len(flat) <= 44 or not cur.strip():
+        return [flat]
+    return [parts[0]] + ["    " + b + (" :" if k == colon - 2 else "") for k, b in enumerate(parts[1:colon])] + ["    " + cur.strip()]
+
+
+class ReviewError(Exception):
+    pass
+
+
+def _digest(*parts):
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+class Review:
+    """One review of the project as it stands on this Mac.  See the note above REVIEW_LEAN."""
+
+    def __init__(self, app):
+        self.app = app
+        self.root = app.root
+        self.git = app.git
+        self._texts = {}
+
+    # ---- the project's Lean files ----------------------------------------
+
+    def modules(self):
+        """The project's Lean files by the names Lean has for them, and the root files that the
+        check of the whole project begins with.  {"files": {module: path}, "roots": [module]}"""
+        lay = lake_layout(self.root)
+        srcs = sorted({lib["src"] for lib in lay["libs"]} | {""}, key=len, reverse=True)
+        files = {}
+        for f in self.app.files(fresh=True):
+            p = f["path"]
+            if not f["lean"] or p == "lakefile.lean":
+                continue
+            for s in srcs:
+                if not s or p.startswith(s + "/"):
+                    rel = p[len(s) + 1:] if s else p
+                    files.setdefault(rel[:-5].replace("/", "."), p)
+                    break
+        libs = [l for l in lay["libs"] if l["default"]] or lay["libs"]
+        roots = [r for l in libs for r in l["roots"] if r in files]
+        if not roots:
+            roots = sorted(m for m in files if "." not in m)
+        return {"files": files, "roots": roots}
+
+    def text_of(self, path):
+        """The lines of a file as it stands on this Mac ([] when it cannot be read)."""
+        if path not in self._texts:
+            try:
+                with open(os.path.join(self.root, path), "r", encoding="utf-8", errors="replace") as f:
+                    self._texts[path] = f.read().replace("\r\n", "\n").split("\n")
+            except OSError:
+                self._texts[path] = []
+        return self._texts[path]
+
+    def old_text_of(self, sha, path):
+        """The lines of a file as a recorded change holds it ([] when it is not there)."""
+        key = (sha, path)
+        if key not in self._texts:
+            r = self.git.git("show", "%s:%s" % (sha, path), background=True)
+            self._texts[key] = r["out"].replace("\r\n", "\n").split("\n") if r["code"] == 0 else []
+        return self._texts[key]
+
+    # ---- what Lean says the project declares -------------------------------
+
+    def listing(self, rec, mods):
+        """Run the panel's Lean program and read its lines.  Raises ReviewError with words for the page."""
+        if not mods["roots"]:
+            raise ReviewError("The panel found no Lean file that the check of the whole project begins with.")
+        folder = tempfile.mkdtemp(prefix="lean-panel-review-")
+        path = os.path.join(folder, "PanelReview.lean")
+        text = (REVIEW_LEAN.replace("--IMPORTS--", "\n".join("import " + lean_module_text(m) for m in mods["roots"]))
+                .replace("--MODULES--", ", ".join(json.dumps(m, ensure_ascii=False) for m in sorted(mods["files"]))))
+        try:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            r = run(["lake", "env", "lean", path], self.root, env=child_env(), timeout=3600,
+                    shown="lake env lean PanelReview.lean   (the panel's own Lean program: it lists what the project declares)")
+        finally:
+            for undo in (lambda: os.unlink(path), lambda: os.rmdir(folder)):
+                try:
+                    undo()
+                except OSError:
+                    pass
+        head, rows, ended, rest = None, [], False, []
+        for line in r["out"].split("\n"):
+            try:
+                if line.startswith("PANEL-REVIEW-ROW "):
+                    rows.append(json.loads(line[len("PANEL-REVIEW-ROW "):]))
+                elif line.startswith("PANEL-REVIEW-HEAD "):
+                    head = json.loads(line[len("PANEL-REVIEW-HEAD "):])
+                elif line.startswith("PANEL-REVIEW-END"):
+                    ended = True
+                elif line.strip():
+                    rest.append(line.replace(folder + os.sep, ""))
+            except ValueError:
+                rest.append(line[:300])
+        shown = dict(r)
+        shown["out"] = "\n".join(["(%d lines about the project, read by the panel)" % len(rows)] + rest[:60])
+        shown["err"] = r["err"].replace(folder + os.sep, "")
+        rec.append(shown)
+        if r["timed_out"]:
+            raise ReviewError("Lean did not finish listing the project's results within an hour.")
+        if r["code"] != 0 or head is None or not ended:
+            said = " ".join((" ".join(rest[:6]) or r["err"].strip() or "no answer").split())[:600]
+            raise ReviewError("Lean could not list the project's results. Its message: " + said)
+        consts = {}
+        for c in rows:
+            if c.get("failed") or not c.get("name"):
+                continue
+            kind = c.get("kind") or ""
+            own = kind + ":" + _digest(c.get("th") or "", _HYGIENE.sub("", c.get("ts") or ""))
+            if kind in DEF_LIKE:
+                own += ":" + _digest(c.get("vh") or "", _HYGIENE.sub("", c.get("vs") or ""))
+            user, sig = c.get("user") or c["name"], c.get("sig") or ""
+            if c.get("private") and sig.startswith(user + "✝"):
+                sig = user + sig[len(user) + 1:]           # Lean marks a name that a file keeps to itself with a dagger; the page says "private"
+            consts[c["name"]] = {"name": c["name"], "user": user, "private": bool(c.get("private")),
+                                 "module": c.get("module"), "kind": kind,
+                                 "safety": c.get("safety") or "", "proj": bool(c.get("proj")), "internal": bool(c.get("internal")),
+                                 "own": own, "tu": c.get("tu") or [], "vu": c.get("vu") or [], "pu": c.get("pu") or [],
+                                 "sorry": bool(c.get("sorry")), "ctors": c.get("ctors") or [], "sig": sig,
+                                 "doc": (c.get("doc") or "").strip(), "axioms": c.get("axioms"), "range": c.get("range")}
+        out = {"format": REVIEW_FORMAT, "lean": head.get("lean") or "", "read": head.get("modules") or [],
+               "files": dict(mods["files"]), "consts": consts,
+               "failed": [c.get("name") for c in rows if c.get("failed")]}
+        out["results"] = self.shape(out, self.text_of)
+        return out
+
+    @staticmethod
+    def reach(consts, start, proofs=False):
+        """Everything of the project that the meaning of `start` rests on: what its statement names,
+        and through each definition what that names in turn.  With `proofs`, also through proofs."""
+        seen, todo = set(), [start]
+        while todo:
+            n = todo.pop()
+            c = consts.get(n)
+            if c is None or n in seen:
+                continue
+            seen.add(n)
+            todo.extend(c["tu"])
+            todo.extend(c["ctors"])
+            if c["kind"] in DEF_LIKE or proofs:
+                todo.extend(c["vu"])
+            if proofs:
+                todo.extend(c["pu"])
+        return seen
+
+    @staticmethod
+    def shape(listing, text_of):
+        """Lean's lines, gathered into the results a person reads: one for each thing written in a
+        file, in the order of the files.  What Lean makes beside it (recursors and the like) stays
+        with it and is not shown."""
+        consts, files = listing["consts"], listing["files"]
+        groups = collections.OrderedDict()
+        for c in consts.values():
+            r = c.get("range")
+            if r and c["module"] in files:
+                groups.setdefault((c["module"], r[4], r[5]), []).append(c)
+        results, owner = [], {}
+        for (module, sl, sc), members in groups.items():
+            shown = [c for c in members if not c["internal"] and c["kind"] not in ("recursor", "quot")]
+            if not shown:
+                continue
+            path = files[module]
+            lines = text_of(path)
+            start = min(c["range"][0] for c in members)
+            end = max(c["range"][2] for c in members)
+            sel = shown[0]["range"]
+            row = lines[sl - 1] if 1 <= sl <= len(lines) else ""
+            written = row[sc:sel[7]] if sel[6] == sl else row[sc:]
+            # the word that begins it: theorem, def, class ... or infixl, notation, macro ...
+            head = "\n".join(lines[start - 1:sl - 1] + [row[:sc]]) if 1 <= start <= sl else ""
+            head = re.sub(r"/-.*?-/", " ", head, flags=re.S)
+            head = re.sub(r"--[^\n]*", " ", head)
+            kws = re.findall(r"(?<![\w.])(%s|%s)(?![\w.'])" % (DECL_KW, "|".join(NOTATION_KW)), head)
+            kw = kws[-1] if kws else None
+            if kw is None:
+                m = re.match(r"\s*(?:@\[[^\]]*\]\s*)*(?:(?:scoped|local|private|protected|public|noncomputable|unsafe|partial|nonrec)\s+)*([A-Za-z_][A-Za-z0-9_]*)", row[sc:])
+                kw = m.group(1) if m else ""
+            plain = bool(re.match(r"^[^\s:()\[\]{},]+$", written))
+            named = [c for c in shown if plain and (c["user"] == written or c["user"].endswith("." + written))]
+            pick = sorted(named or shown, key=lambda c: (KIND_ORDER.index(c["kind"]) if c["kind"] in KIND_ORDER else 99, len(c["name"])))[0]
+            notation = kw in NOTATION_KW and not named
+            kind = "notation" if notation else "field" if pick["proj"] else pick["kind"]
+            text = "\n".join(lines[start - 1:end])
+            first = " ".join(row.split())
+            res = {"id": ("notation " + first) if notation else pick["name"],
+                   "name": None if notation else pick["user"], "short": first if notation else written,
+                   "kind": kind, "kw": kw, "path": path, "module": module, "line": sl, "col": sc, "sel_end": sel[7] if sel[6] == sl else len(row),
+                   "start": start, "end": end, "main": pick["name"], "consts": sorted(c["name"] for c in members),
+                   "sig": text if notation else pick["sig"], "doc": "" if notation else pick["doc"],
+                   "safety": pick["safety"], "private": bool(pick.get("private")) and not notation,
+                   "also": [{"name": c["user"], "kind": c["kind"], "sig": c["sig"]} for c in shown
+                            if c is not pick and not (c["kind"] == "constructor" and pick["kind"] in ("class", "structure"))]}
+            for c in members:
+                owner[c["name"]] = res["id"]
+            results.append(res)
+        results.sort(key=lambda r: (r["path"].lower(), r["start"], r["line"], r["col"]))
+        # what Lean made without a place in a file belongs to the result whose name begins its own
+        mains = sorted(((r["main"], r["id"]) for r in results), key=lambda x: -len(x[0]))
+        for name in consts:
+            if name not in owner:
+                owner[name] = next((rid for main, rid in mains if name.startswith(main + ".")), None)
+        listing["owner"] = owner
+        by_id = {r["id"]: r for r in results}
+        owned = collections.defaultdict(list)
+        for name, rid in owner.items():
+            owned[rid].append(name)
+        # the state of each: proved, open, resting on something open, or resting on further axioms
+        for r in results:
+            c = consts[r["main"]]
+            ax = c["axioms"]
+            r["axioms"] = ax
+            r["extra"] = [a for a in (ax or []) if a not in STANDARD_AXIOMS and a != "sorryAx"]
+            r["rests_on"] = []
+            if r["kind"] == "notation":
+                r["status"], r["axioms"], r["extra"] = "notation", [], []
+            elif ax is None:
+                r["status"] = "unknown"
+            elif c["kind"] == "axiom":
+                r["status"] = "axiom"
+            elif "sorryAx" in ax:
+                # (a `sorry` inside a definition can sit in a lemma that Lean split off from it, such as x._proof_1)
+                r["status"] = "open" if any(consts[n]["sorry"] for n in owned[r["id"]]) else "rests"
+            elif r["extra"]:
+                r["status"] = "axioms"
+            else:
+                r["status"] = "proved"
+        for r in results:
+            if r["status"] == "rests":
+                deep = Review.reach(consts, r["main"], proofs=True)
+                for n in r["consts"]:
+                    deep |= Review.reach(consts, n, proofs=True)
+                ids = {owner.get(n) for n in deep}
+                r["rests_on"] = sorted(by_id[i]["name"] or by_id[i]["short"] for i in ids
+                                       if i and i != r["id"] and by_id[i]["status"] == "open")
+        return results
+
+    # ---- the listings the panel keeps ------------------------------------
+
+    def keep_dir(self):
+        """Where the listings are kept: in the project's folder .lake when Git leaves that alone
+        (it holds what Lean builds), otherwise among the temporary files of this Mac."""
+        if os.path.isdir(os.path.join(self.root, ".lake")):
+            r = self.git.git("check-ignore", "-q", "--", ".lake/panel-review/x.json", background=True)
+            if r["code"] == 0:
+                return os.path.join(self.root, ".lake", "panel-review")
+        return os.path.join(tempfile.gettempdir(), "lean-panel-review-%s" % hashlib.sha1(self.root.encode("utf-8")).hexdigest()[:12])
+
+    def kept(self, tree):
+        """The listing kept for a state of the files, or None."""
+        if not tree:
+            return None
+        try:
+            with open(os.path.join(self.keep_dir(), "%s-f%d.json" % (tree, REVIEW_FORMAT)), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("format") == REVIEW_FORMAT and data.get("tree") == tree and isinstance(data.get("consts"), dict):
+                return data
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def keep(self, tree, listing):
+        """Keep a listing under the name of the state of the files it was made from."""
+        d = self.keep_dir()
+        data = dict(listing, tree=tree, made=time.time())
+        try:
+            os.makedirs(d, exist_ok=True)
+            tmp = os.path.join(d, ".writing-%d" % os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, os.path.join(d, "%s-f%d.json" % (tree, REVIEW_FORMAT)))
+            mine = sorted((x for x in os.listdir(d) if re.match(r"^[0-9a-f]{40,64}-f\d+\.json$", x)),
+                          key=lambda x: os.path.getmtime(os.path.join(d, x)))
+            for x in mine[:-REVIEW_KEEP]:          # the panel's own notes only: never a file of the project
+                os.unlink(os.path.join(d, x))
+        except OSError:
+            return False
+        return True
+
+    def tree_of(self, ref):
+        r = self.git.git("rev-parse", "-q", "--verify", ref + "^{tree}", background=True)
+        return r["out"].strip() if r["code"] == 0 else None
+
+    # ---- what a branch changes ---------------------------------------------
+
+    VIEW_KEYS = ("id", "name", "short", "kind", "kw", "path", "line", "start", "end", "sig", "doc", "status",
+                 "axioms", "extra", "rests_on", "safety", "private", "also")
+    # a changed result whose statement Lean prints exactly as before: where the difference lies
+    CHANGED_HOW = {
+        "body": "Lean prints its statement as before. What changed is its body: what it is defined to be.",
+        "statement": "Lean prints the statement as before. The difference is in what is not printed: an implicit argument, a universe or an instance.",
+        "parts": "Lean prints its statement as before. What changed is one of its parts: a constructor, or something Lean made for it.",
+        "kind": "It is now a different kind of thing.",
+    }
+    DECLARED = re.compile(r"(?m)^[ \t]*(?:@\[[^\]\n]*\][ \t]*)*(?:(?:private|protected|public|noncomputable|unsafe|partial|nonrec|scoped|local)[ \t]+)*"
+                          r"(theorem|lemma|def|abbrev|instance|structure|class|inductive|axiom|opaque)[ \t]+([^\s:(\[{⦃]+)")
+
+    @classmethod
+    def view(cls, r, **more):
+        v = {k: r.get(k) for k in cls.VIEW_KEYS}
+        v.update(more)
+        return v
+
+    @staticmethod
+    def _inside(h, start, end):
+        """Does a changed place lie wholly inside the lines start..end?"""
+        if h["new_n"]:
+            return h["new"] >= start and h["new"] + h["new_n"] - 1 <= end
+        return start <= h["new"] < end
+
+    @staticmethod
+    def _touches(h, start, end):
+        if h["new_n"]:
+            return h["new"] <= end and h["new"] + h["new_n"] - 1 >= start
+        return start <= h["new"] < end
+
+    def changed_files(self, st, base_sha):
+        """The files that differ from the recorded change `base_sha`: {path: "new" | "changed" | "removed"}."""
+        files = collections.OrderedDict()
+        r = self.git.git("diff", "--no-ext-diff", "--no-renames", "--name-status", "-z", base_sha, "--", background=True)
+        parts = r["out"].split("\0") if r["code"] == 0 else []
+        for i in range(0, len(parts) - 1, 2):
+            base = os.path.basename(parts[i + 1])
+            if base != ".DS_Store" and not base.startswith(".panel-save-"):
+                files[parts[i + 1]] = {"A": "new", "D": "removed"}.get(parts[i][:1], "changed")
+        for f in st["files"]:
+            if f["kind"] == "new":
+                files.setdefault(f["path"], "new")
+        return files
+
+    def hunks_of(self, base_sha, path, kind):
+        if kind == "new":
+            lines = self.text_of(path)
+            if lines and lines[-1] == "":
+                lines = lines[:-1]
+            return [{"old": 0, "old_n": 0, "new": 1, "new_n": len(lines), "minus": [], "plus": list(lines)}] if lines else []
+        r = self.git.git("diff", "--no-ext-diff", "--no-renames", "-U0", base_sha, "--", path, background=True)
+        return parse_hunks(r["out"]) if r["code"] == 0 else []
+
+    def compare(self, new, st, base_sha, base):
+        """What the files on this Mac change against the recorded change `base_sha`.
+        `new`: Lean's listing of the files as they are, or None when Lean's check does not pass.
+        `base`: the listing kept for `base_sha`, or None.  With both, results are compared as Lean
+        holds them; otherwise by the text of the files."""
+        exact = bool(new and base)
+        files = self.changed_files(st, base_sha)
+        hunks = {p: self.hunks_of(base_sha, p, k) for p, k in files.items() if p.lower().endswith(".lean")}
+        out = {"exact": exact, "added": [], "changed": [], "rests": [], "removed": [], "quiet": [], "comments": [],
+               "lines": [], "files": [],
+               "plus": [(p, h["new"] + k, l) for p, hs in hunks.items() for h in hs for k, l in enumerate(h["plus"])]}
+        results = new["results"] if new else []
+        by_id = {r["id"]: r for r in results}
+        base_by_id = {r["id"]: r for r in base["results"]} if exact else {}
+
+        def places(r):
+            """The changed places that touch a result, each cut down to the lines of the result:
+            the new lines inside it, and the old lines that stood inside it before."""
+            b = base_by_id.get(r["id"])
+            out_ = []
+            for h in hunks.get(r["path"], []):
+                if not self._touches(h, r["start"], r["end"]):
+                    continue
+                plus = [(h["new"] + k, l) for k, l in enumerate(h["plus"]) if r["start"] <= h["new"] + k <= r["end"]]
+                if b is not None and b["path"] == r["path"]:
+                    minus = [(h["old"] + k, l) for k, l in enumerate(h["minus"]) if b["start"] <= h["old"] + k <= b["end"]]
+                    doc_only = all(n < r["line"] for n, _ in plus) and all(n < b["line"] for n, _ in minus)
+                else:
+                    minus = [(h["old"] + k, l) for k, l in enumerate(h["minus"])]
+                    doc_only = bool(plus) and all(n < r["line"] for n, _ in plus)
+                if any(l.strip() for _, l in plus + minus):
+                    out_.append({"at": max(r["start"], h["new"] + (0 if h["new_n"] else 1)), "minus": [l for _, l in minus[:60]],
+                                 "plus": [l for _, l in plus[:60]], "more": max(0, len(minus) - 60) + max(0, len(plus) - 60),
+                                 "new": h["new"], "new_n": h["new_n"], "doc_only": doc_only})
+            return out_
+
+        def name_of(r):
+            return r["name"] or r["short"]
+
+        if exact:
+            nc, bc = new["consts"], base["consts"]
+
+            def content(listing, main):
+                c = listing["consts"].get(main)
+                return None if c is None else [(n, listing["consts"][n]["own"]) for n in [main] + sorted(c["ctors"])
+                                                 if n in listing["consts"]]
+            for r in results:
+                hs = places(r)
+                b = base_by_id.get(r["id"])
+                if b is None:
+                    out["added"].append(self.view(r, places=[]))
+                    continue
+                mine = {r["main"]} | set(nc[r["main"]]["ctors"])
+                differs = [n for n in self.reach(nc, r["main"]) - mine if n not in bc or bc[n]["own"] != nc[n]["own"]]
+                why = sorted({name_of(by_id[i]) for i in {new["owner"].get(n) for n in differs} if i and i != r["id"] and i in by_id})
+                was, now = content(base, b["main"]), content(new, r["main"])
+                if r["kind"] != "notation" and (now != was or (differs and not why)):
+                    # what differs: the statement, the body of a definition, or a part (a constructor, a helper Lean made)
+                    o, n = bc[b["main"]]["own"].split(":"), nc[r["main"]]["own"].split(":")
+                    what = "kind" if o[0] != n[0] else "statement" if o[1] != n[1] else "body" if o[2:] != n[2:] else "parts"
+                    out["changed"].append(self.view(r, before={"sig": b["sig"], "doc": b["doc"], "kind": b["kind"]}, what=what,
+                                                    places=[h for h in hs if not h["doc_only"]]))
+                elif why:
+                    out["rests"].append(self.view(r, why=why))
+                elif any(not h["doc_only"] for h in hs):
+                    out["quiet"].append({"name": name_of(r), "path": r["path"], "line": r["line"],
+                                         "what": "proof" if r["kind"] == "theorem" else "text"})
+                if r["kind"] != "notation" and r["doc"] != b["doc"]:
+                    out["comments"].append({"name": name_of(r), "path": r["path"], "line": r["line"],
+                                            "before": b["doc"], "after": r["doc"]})
+            for b in base["results"]:
+                if b["id"] not in by_id:
+                    out["removed"].append(self.view(b, status=None, axioms=None))
+        else:
+            touched = set()
+            for r in results:
+                hs = places(r)
+                kind = files.get(r["path"])
+                if kind == "new":
+                    out["added"].append(self.view(r, places=[]))
+                    touched.add(r["id"])
+                    continue
+                if not hs:
+                    continue
+                old = "\n".join(self.old_text_of(base_sha, r["path"]))
+                was = {m.group(2).split(".")[-1] for m in self.DECLARED.finditer(old)}
+                if r["kind"] == "notation":
+                    was = set() if all(" ".join(l.split()) != r["short"] for l in old.split("\n")) else {r["short"]}
+                if r["short"].split(".")[-1] not in was and r["short"] not in was:
+                    out["added"].append(self.view(r, places=[]))
+                    touched.add(r["id"])
+                    continue
+                lines = self.text_of(r["path"])
+                e = statement_end(lines, r["line"] - 1, r["sel_end"], r["end"] - 1) if r["kind"] in ("theorem", "axiom") else None
+                last = e[0] + 1 if e else r["end"]
+                in_doc = [h for h in hs if self._inside(h, r["start"], r["line"] - 1)] if r["line"] > r["start"] else []
+                in_doc = [h for h in in_doc if h["new_n"]]
+                in_statement = [h for h in hs if h not in in_doc and self._touches(h, r["line"], last)]
+                if r["kind"] in ("theorem", "axiom") and not in_statement and len(in_doc) < len(hs):
+                    out["quiet"].append({"name": name_of(r), "path": r["path"], "line": r["line"], "what": "proof"})
+                elif len(in_doc) < len(hs):
+                    out["changed"].append(self.view(r, before=None, what="text", places=[h for h in hs if h not in in_doc]))
+                    touched.add(r["id"])
+                if in_doc:
+                    out["comments"].append({"name": name_of(r), "path": r["path"], "line": r["line"],
+                                            "before": "\n".join(l for h in in_doc for l in h["minus"]),
+                                            "after": "\n".join(l for h in in_doc for l in h["plus"])})
+            if new:
+                moved = {n for r in results if r["id"] in touched for n in r["consts"]}
+                for r in results:
+                    if r["id"] in touched:
+                        continue
+                    deep = self.reach(new["consts"], r["main"]) & moved
+                    why = sorted({name_of(by_id[i]) for i in {new["owner"].get(n) for n in deep} if i and i != r["id"] and i in by_id})
+                    if why:
+                        out["rests"].append(self.view(r, why=why))
+                        out["quiet"] = [q for q in out["quiet"] if q["name"] != name_of(r)]
+            # what the old files declared and the new ones do not, by name
+            for p, kind in files.items():
+                if not p.lower().endswith(".lean") or kind == "new":
+                    continue
+                now = {r["short"].split(".")[-1] for r in results if r["path"] == p}
+                old_lines = self.old_text_of(base_sha, p)
+                for m in self.DECLARED.finditer("\n".join(old_lines)):
+                    short = m.group(2).split(".")[-1]
+                    if new and (short not in now or kind == "removed"):
+                        line = "\n".join(old_lines)[:m.start(2)].count("\n") + 1
+                        out["removed"].append({"id": m.group(2), "name": m.group(2), "short": short, "kind": KIND_WORD.get(m.group(1), m.group(1)),
+                                               "kw": m.group(1), "path": p, "line": line, "sig": " ".join(old_lines[line - 1].split()),
+                                               "doc": "", "status": None, "axioms": None, "extra": [], "rests_on": [], "safety": "", "also": []})
+        # under each new or changed thing, the results that rest on it
+        for r in out["added"] + out["changed"]:
+            r["used_by"] = sorted(x["name"] or x["short"] for x in out["rests"] if (r["name"] or r["short"]) in x["why"])
+        # the changed lines that belong to no result: imports, variables, namespaces, options, and
+        # whatever stands in a file that Lean does not read
+        for p, hs in hunks.items():
+            spans = [(r["start"], r["end"]) for r in results if r["path"] == p]
+            old_spans = [(r["start"], r["end"]) for r in base["results"] if r["path"] == p] if exact else None
+            rest = []
+            for h in hs:
+                plus = [l for k, l in enumerate(h["plus"]) if l.strip() and not any(a_ <= h["new"] + k <= b_ for a_, b_ in spans)]
+                if old_spans is not None:
+                    minus = [l for k, l in enumerate(h["minus"]) if l.strip() and not any(a_ <= h["old"] + k <= b_ for a_, b_ in old_spans)]
+                else:
+                    minus = [] if any(self._touches(h, a_, b_) for a_, b_ in spans) else [l for l in h["minus"] if l.strip()]
+                if plus or minus:
+                    rest.append({"at": h["new"] + (0 if h["new_n"] else 1), "minus": minus[:60], "plus": plus[:60],
+                                 "more": max(0, len(minus) - 60) + max(0, len(plus) - 60)})
+            if rest:
+                out["lines"].append({"path": p, "kind": files.get(p), "places": rest})
+        for p, kind in files.items():
+            low = p.lower()
+            if low.endswith(".lean") and os.path.basename(p) != "lakefile.lean":
+                group = "lean"
+            elif os.path.basename(p) in SETTINGS_FILES:
+                group = "settings"
+            elif p.startswith(".github/"):
+                group = "workflow"
+            elif p.startswith("panel/"):
+                group = "panel"
+            else:
+                group = "other"
+            out["files"].append({"path": p, "kind": kind, "group": group})
+        out["files"].sort(key=lambda f: (("settings", "workflow", "lean", "other", "panel").index(f["group"]), f["path"].lower()))
+        return out
+
+    # ---- the review itself -------------------------------------------------
+
+    @staticmethod
+    def state_words(r):
+        """The state of a result in the words of the list of results."""
+        s = r.get("status")
+        if s == "proved":
+            how = "" if r.get("axioms") is None else " · no axioms" if not r["axioms"] else " · standard axioms only"
+            return ("Proved" if r["kind"] == "theorem" else "Complete") + how
+        if s == "open":
+            return "Open: proof missing" if r["kind"] == "theorem" else "Open: not finished"
+        if s == "rests":
+            return "Rests on " + ", ".join(r["rests_on"]) if r.get("rests_on") else "Rests on an open result"
+        if s == "axiom":
+            return "Assumed without proof (axiom)"
+        if s == "axioms":
+            return "Rests on the assumption " + ", ".join(r.get("extra") or [])
+        if s == "notation":
+            return ""
+        return "Not determined" if s else ""
+
+    def run(self, rec):
+        app, git = self.app, self.git
+        st = git.status()
+        if st["situation"]["code"] in BLOCKING:
+            return {"ok": False, "summary": "No review was made. " + st["situation"]["text"]}
+        made = time.time()
+        built = app.build(rec)
+        st = git.status()
+        mods = self.modules()
+        new, trouble = None, None
+        if built["ok"]:
+            try:
+                new = self.listing(rec, mods)
+            except ReviewError as e:
+                trouble = str(e)
+        branch = st["branch"]
+        default = st.get("default") or "main"
+        ref = "origin/" + default if git.ref_exists("refs/remotes/origin/" + default) else default
+        head, tip = git.rev("HEAD"), git.rev(ref)
+        base_sha, main_ahead = None, 0
+        if head and tip:
+            mb = git.git("merge-base", "HEAD", ref, background=True)["out"].strip() or None
+            if mb and (mb != head or st["files"]):
+                base_sha = mb
+            c = git.git("rev-list", "--count", "HEAD.." + ref, background=True)
+            main_ahead = int(c["out"].strip() or 0) if c["code"] == 0 and c["out"].strip().isdigit() else 0
+        base = self.kept(self.tree_of(base_sha)) if base_sha and new else None
+        if new and not st["files"]:
+            self.keep(self.tree_of("HEAD"), new)
+        changes = self.compare(new, st, base_sha, base) if base_sha else None
+        mode = "none" if not base_sha else "exact" if (new and base) else "text"
+        remote_sha = git.rev("refs/remotes/origin/" + branch) if branch else None
+        gh = app.github.view(st, remote_sha) if st["ok"] else {}
+
+        results = [self.view(r) for r in new["results"]] if new else []
+        for r in results:
+            r["state"] = self.state_words(r)
+        if changes:
+            for key in ("added", "changed", "rests", "removed"):
+                for r in changes[key]:
+                    r["state"] = self.state_words(r)
+
+        # ---- the state of things ----
+        lines = []
+
+        def say(kind, text):
+            lines.append({"kind": kind, "text": text})
+        secs = next((c.get("seconds") for c in rec if c.get("argv") == ["lake", "build"]), None)
+        if built["ok"]:
+            say("ok", "Lean's check of the whole project passes on this Mac (lake build%s)." % (", %s" % span(secs) if secs is not None else ""))
+        else:
+            say("bad", built["summary"] + " The results cannot be listed until the check passes.")
+        if trouble:
+            say("bad", trouble)
+        waiting = [r for r in results if r["status"] in ("open", "rests")]
+        if new:
+            say("ok" if not waiting else "warn", "No proof is missing." if not waiting else
+                "%d result%s not finished: a proof is missing, or it rests on one that is." % (len(waiting), " is" if len(waiting) == 1 else "s are"))
+        short = lambda sha: (sha or "")[:7]
+        if mode == "none":
+            if st.get("on_default"):
+                say("info", "This is %s as it stands on this Mac. There is nothing to compare it with; the page lists the project." % default)
+            else:
+                say("info", "This branch holds nothing that %s does not hold. The page lists the project as it stands." % default)
+        else:
+            on_main = bool(st.get("on_default"))
+            against = ("%s as last recorded (change %s)" if on_main else "%s where this branch left it (change %s)") % (default, short(base_sha))
+            if mode == "exact":
+                say("ok", "Compared with %s: result by result, as Lean holds them." % against)
+            elif new:
+                if on_main:
+                    way = ("record your change (the panel asks for a new branch). Then open %s from the Branch menu, click Review there, "
+                           "come back to the new branch and click Review again." % default)
+                elif main_ahead:
+                    way = ("bring %s into this branch first (Branch menu). Then open %s, click Review there, come back to this branch "
+                           "and click Review again." % (default, default))
+                else:
+                    way = "open %s from the Branch menu, click Review there, come back to this branch and click Review again." % default
+                say("warn", "Compared with %s by the text of the files only. Lean's reading of %s in that state is not kept on this Mac, "
+                    "so the panel cannot tell whether a statement means the same as before. For the exact comparison: %s" % (against, default, way))
+            else:
+                say("warn", "Compared with %s by the text of the files only." % against)
+            if mode == "exact" and (base.get("lean") or "") != new["lean"]:
+                say("warn", "Lean's version differs: %s for %s, %s now. The forms that Lean holds can differ for that reason alone, so "
+                    "results may be listed as changed that mean the same." % (base.get("lean") or "not known", against, new["lean"]))
+        if main_ahead and base_sha:
+            say("warn", "%s has %d change%s that this branch does not have. After a merge, %s holds both; this review does not cover "
+                "the two together. To cover them, bring %s into this branch (Branch menu) and review again."
+                % (default, main_ahead, "" if main_ahead == 1 else "s", default, default))
+        elif main_ahead and st.get("on_default"):
+            say("warn", "GitHub has %d change%s in %s that this Mac does not have. Click Get latest." % (main_ahead, "" if main_ahead == 1 else "s", default))
+        elif main_ahead:
+            say("info", "%s has moved on by %d change%s since. This page lists the branch, not %s." % (default, main_ahead, "" if main_ahead == 1 else "s", default))
+        n_files = len(st["files"])
+        unsent = st["ahead"] if st["upstream"] and not st["gone"] else None
+        if n_files:
+            say("warn", "%d file%s on this Mac %s changed and not recorded. The review reads the files as they are now. GitHub does not have these changes."
+                % (n_files, "" if n_files == 1 else "s", "is" if n_files == 1 else "are"))
+        if branch and not st.get("on_default"):
+            if not remote_sha:
+                say("warn", "This branch is on this Mac only. GitHub does not have it.")
+            elif unsent:
+                say("warn", "%d recorded change%s not sent. GitHub would merge an older state than the one reviewed here."
+                    % (unsent, " is" if unsent == 1 else "s are"))
+            elif st["behind"]:
+                say("warn", "GitHub has %d change%s in this branch that this Mac does not have. Click Get latest and review again."
+                    % (st["behind"], "" if st["behind"] == 1 else "s"))
+            elif not n_files:
+                say("ok", "This Mac and GitHub hold the same state of this branch (change %s)." % short(head))
+            pr = gh.get("pr")
+            if pr:
+                say("info", "Pull request #%s is open: %s" % (pr.get("number"), pr.get("title") or ""))
+            elif gh.get("unseen"):
+                say("info", "Pull requests: %s." % gh["unseen"].lower())
+            else:
+                say("info", "No pull request is open for this branch.")
+            rb = gh.get("rebuild") or {}
+            if rb.get("state") in ("passed", "failed", "running"):
+                both = ""
+                if rb.get("merged") is not None:
+                    both = ", alone and as %s would be after the merge" % (rb.get("into") or default) if rb.get("merged") == rb.get("state") \
+                        and rb.get("alone") in (None, rb.get("state")) else " (alone: %s; as merged: %s)" % (rb.get("alone") or "not known", rb.get("merged"))
+                older = "" if not remote_sha or rb.get("sha") == short(remote_sha) else ", which is not the newest change of this branch"
+                say({"passed": "ok", "failed": "bad", "running": "info"}[rb["state"]],
+                    "GitHub's rebuild of change %s%s: %s%s." % (rb.get("sha") or "?", older, {"passed": "passed", "failed": "failed", "running": "still running"}[rb["state"]], both))
+            elif remote_sha:
+                say("info", "GitHub's rebuild: %s." % (rb.get("text") or "not known").lower())
+        info = app.project_info()
+        say("info", "Lean: %s%s." % (new["lean"] if new else info.get("toolchain") or "version not known", "; the project uses Mathlib" if info.get("mathlib") else ""))
+
+        # ---- worth a look ----
+        flags = []
+        unread = []
+        if new:
+            read = set(new["read"])
+            unread = sorted(p for m, p in mods["files"].items() if m not in read)
+            if unread:
+                flags.append({"kind": "warn", "text": "Lean files that no other file imports. The check of the whole project and GitHub's rebuild "
+                              "do not read them, and this review does not list what they state.", "items": unread})
+            exits = []
+            for m in new["read"]:
+                p = mods["files"].get(m)
+                for i, l in enumerate(self.text_of(p) if p else []):
+                    if re.match(r"^\s*#exit\b", l):
+                        exits.append("%s, line %d" % (p, i + 1))
+            if exits:
+                flags.append({"kind": "bad", "text": "#exit: Lean stops reading a file at this line. Whatever stands below it is not checked.", "items": exits})
+            risky = ["%s (%s)" % (r["name"] or r["short"], r["safety"]) for r in results if r.get("safety")]
+            if risky:
+                flags.append({"kind": "warn", "text": "Definitions marked unsafe or partial. Lean does not check them as it checks the rest.", "items": risky})
+            opaque = [r["name"] for r in results if r["kind"] == "opaque"]
+            if opaque:
+                flags.append({"kind": "info", "text": "Things declared opaque: they have a statement, and Lean hides what they are.", "items": opaque})
+            native = [r["name"] or r["short"] for r in results
+                      if any(a in ("Lean.ofReduceBool", "Lean.trustCompiler") or "native_decide" in a for a in (r.get("axioms") or []))]
+            if native:
+                flags.append({"kind": "warn", "text": "Results that rest on running compiled code (native_decide) and not on Lean's kernel alone.", "items": native})
+        if changes:
+            plus = changes.pop("plus", [])
+            opts = ["%s, line %d: %s" % (p, n, " ".join(l.split())[:120]) for p, n, l in plus if re.match(r"^\s*set_option\b", l)]
+            if opts:
+                flags.append({"kind": "warn", "text": "New or changed set_option lines. They change how Lean reads what follows.", "items": opts})
+            attrs = ["%s, line %d: %s" % (p, n, " ".join(l.split())[:120]) for p, n, l in plus if re.search(r"@\[[^\]]*\b(implemented_by|extern|csimp)\b", l)]
+            if attrs:
+                flags.append({"kind": "warn", "text": "New lines that tell Lean to run other code than the definition says (implemented_by, extern, csimp).", "items": attrs})
+            sets = [f["path"] for f in changes["files"] if f["group"] == "settings"]
+            whose = "The changes on this Mac touch" if st.get("on_default") else "This branch changes"
+            if sets:
+                flags.append({"kind": "warn", "text": whose + " the project's settings: which Lean, which libraries, which files are checked. "
+                              "With other libraries a statement can mean something else although no line of it changed.", "items": sets})
+            flows = [f["path"] for f in changes["files"] if f["group"] == "workflow"]
+            if flows:
+                flags.append({"kind": "warn", "text": whose + " what GitHub runs for its rebuild.", "items": flows})
+
+        # ---- axioms ----
+        axioms = None
+        if new:
+            with_ax = [r for r in results if r.get("axioms")]
+            declared = [r["name"] for r in results if r["kind"] == "axiom"]
+            beyond = [{"name": r["name"] or r["short"], "axioms": r["extra"]} for r in results if r.get("extra") and r["kind"] != "axiom"]
+            standard = sorted({a for r in results for a in (r.get("axioms") or []) if a in STANDARD_AXIOMS}, key=STANDARD_AXIOMS.index)
+            if declared or beyond:
+                word = "Some results rest on more than Lean's three standard axioms."
+            elif standard:
+                word = "%d result%s on axioms, and only on Lean's standard ones: %s." % (
+                    len([r for r in with_ax if r["status"] == "proved"]), " rests" if len([r for r in with_ax if r["status"] == "proved"]) == 1 else "s rest",
+                    ", ".join(standard))
+            else:
+                word = "No result rests on an axiom."
+            axioms = {"text": word, "declared": declared, "beyond": beyond, "standard": standard}
+
+        # ---- every result, file by file ----
+        every = []
+        if new:
+            for p in sorted({r["path"] for r in results}, key=str.lower):
+                every.append({"path": p, "results": [r for r in results if r["path"] == p]})
+        counts = collections.OrderedDict()
+        for r in results:
+            counts[r["kind"]] = counts.get(r["kind"], 0) + 1
+
+        ident = git.identity()
+        data = {"made": made, "panel": VERSION, "project": app.name, "by": ident.get("name") or "",
+                "of": [branch, st.get("oid"), sorted((f["path"], f["kind"]) for f in st["files"])],
+                "branch": branch, "default": default, "on_default": bool(st.get("on_default")),
+                "head": short(head), "base": short(base_sha) if base_sha else None, "mode": mode,
+                "built": bool(built["ok"]), "listed": bool(new), "state": lines,
+                "changes": changes, "waiting": [r for r in results if r["status"] in ("open", "rests", "unknown")],
+                "axioms": axioms, "flags": flags, "every": every, "counts": counts, "total": len(results),
+                "kept": bool(new and not st["files"])}
+        data["text"] = self.text(data)
+        if not new:
+            summary = "Review made, without the list of results: " + (trouble or built["summary"])
+        else:
+            bits = []
+            if changes:
+                for key, one, many in (("added", "1 new", "%d new"), ("changed", "1 changed", "%d changed"),
+                                       ("rests", "1 resting on a change", "%d resting on a change"), ("removed", "1 removed", "%d removed")):
+                    n = len(changes[key])
+                    if n:
+                        bits.append(one if n == 1 else many % n)
+            what = ("of the branch %s against %s" % (branch, default)) if base_sha and not st.get("on_default") else "of the project"
+            summary = "Review made %s: %d result%s%s. %s" % (what, len(results), "" if len(results) == 1 else "s",
+                                                           (" (" + ", ".join(bits) + ")") if bits else "",
+                                                           "No proof is missing." if not waiting else "%d not finished." % len(waiting))
+        return {"ok": True, "summary": summary, "review": data}
+
+    # ---- the review as text ------------------------------------------------
+
+    @staticmethod
+    def text(d):
+        """The review as text, for the clipboard: Markdown that also reads well as it stands."""
+        out = []
+        w = out.append
+        title = ("Review of the branch %s against %s" % (d["branch"], d["default"])) if d["mode"] != "none" and not d["on_default"] \
+            else "Review of %s" % (d["branch"] or d["project"])
+        w("# " + title)
+        w("")
+        w("Project %s, change %s. Made %s by the Lean panel %s%s." % (
+            d["project"], d["head"] or "?", time.strftime("%Y-%m-%d %H:%M", time.localtime(d["made"])), d["panel"].split(" ")[0],
+            (" for " + d["by"]) if d["by"] else ""))
+        w("")
+        w("## The state of things")
+        w("")
+        mark = {"ok": "ok", "warn": "LOOK", "bad": "FAILS", "info": "note"}
+        for l in d["state"]:
+            w("- [%s] %s" % (mark.get(l["kind"], "note"), l["text"]))
+
+        def block(r, label=None):
+            where = "%s, line %s" % (r["path"], r["line"])
+            head = "**%s%s %s**" % ("private " if r.get("private") else "", r["kind"], ("`%s`" % r["name"]) if r["name"] else "")
+            w("%s (%s)%s" % (head.replace("  ", " ").replace(" **", "**"), where, (" · " + r["state"]) if r.get("state") else ""))
+            if r.get("doc"):
+                w("")
+                for l in r["doc"].split("\n"):
+                    w("> " + l)
+            w("")
+            if label:
+                w(label)
+                w("")
+            w("```lean")
+            for l in (flow_signature(r["sig"]) if r["kind"] != "notation" else r["sig"].split("\n")):
+                w(l)
+            w("```")
+            for a in r.get("also") or []:
+                w("Made with it: %s `%s`" % (a["kind"], " ".join(a["sig"].split())))
+            w("")
+
+        def diff(places):
+            if not places:
+                return
+            w("```diff")
+            for p in places:
+                w("@@ line %d @@" % p["at"])
+                for l in p["minus"]:
+                    w("-" + l)
+                for l in p["plus"]:
+                    w("+" + l)
+                if p.get("more"):
+                    w("... %d more lines" % p["more"])
+            w("```")
+            w("")
+
+        c = d["changes"]
+        if c:
+            w("")
+            w("## What is changed on this Mac" if d["on_default"] else "## What this branch changes")
+            w("")
+            w("Compared %s." % ("result by result, as Lean holds them" if c["exact"] else "by the text of the files only"))
+            w("")
+            if not (c["added"] or c["changed"] or c["rests"] or c["removed"]):
+                w("No statement or definition is new, changed or removed.")
+                w("")
+            for key, label in (("added", "New"), ("changed", "Changed"), ("rests", "Wording unchanged, resting on something changed"), ("removed", "Removed")):
+                if not c[key]:
+                    continue
+                w("### %s (%d)" % (label, len(c[key])))
+                w("")
+                for r in c[key]:
+                    block(r, "Now, as Lean reads it:" if key == "changed" and r.get("before") and r["before"]["sig"] != r["sig"] else None)
+                    if key == "changed" and r.get("before"):
+                        if r["before"]["sig"] != r["sig"]:
+                            w("Before, as Lean read it:")
+                            w("")
+                            w("```lean")
+                            for l in flow_signature(r["before"]["sig"]):
+                                w(l)
+                            w("```")
+                        else:
+                            w(Review.CHANGED_HOW.get(r.get("what"), Review.CHANGED_HOW["statement"]))
+                        w("")
+                    if key == "changed":
+                        diff(r.get("places"))
+                    if key == "rests":
+                        w("It rests on: %s." % ", ".join("`%s`" % x for x in r["why"]))
+                        w("")
+                    if r.get("used_by"):
+                        w("These rest on it, their wording unchanged: %s." % ", ".join("`%s`" % x for x in r["used_by"]))
+                        w("")
+            if c["quiet"]:
+                proofs = [q["name"] for q in c["quiet"] if q["what"] == "proof"]
+                texts = [q["name"] for q in c["quiet"] if q["what"] != "proof"]
+                w("### Changed without a change of meaning")
+                w("")
+                if proofs:
+                    w("Proof changed, statement %s: %s." % ("the same" if c["exact"] else "untouched", ", ".join("`%s`" % x for x in proofs)))
+                if texts:
+                    w("Text changed, the same to Lean: %s." % ", ".join("`%s`" % x for x in texts))
+                w("")
+            if c["comments"]:
+                w("### Comments changed")
+                w("")
+                for m in c["comments"]:
+                    w("`%s` (%s, line %s)" % (m["name"], m["path"], m["line"]))
+                    w("")
+                    w("```diff")
+                    for l in (m["before"] or "").split("\n"):
+                        if l.strip():
+                            w("-" + l)
+                    for l in (m["after"] or "").split("\n"):
+                        if l.strip():
+                            w("+" + l)
+                    w("```")
+                    w("")
+            if c["lines"]:
+                w("### Other changed lines in Lean files")
+                w("")
+                w("Lines outside any single result: imports, variables, namespaces, options. They can change what the statements below them mean."
+                  + (" Lean's reading of every statement was compared, so such an effect shows above." if c["exact"] else ""))
+                w("")
+                for f in c["lines"]:
+                    w("%s%s" % (f["path"], " (new file)" if f["kind"] == "new" else " (removed)" if f["kind"] == "removed" else ""))
+                    w("")
+                    diff(f["places"])
+            others = [f for f in c["files"] if f["group"] != "lean"]
+            if others:
+                w("### Other files")
+                w("")
+                for f in others:
+                    w("- %s (%s)" % (f["path"], f["kind"]))
+                w("")
+        if d["listed"]:
+            w("")
+            w("## Proofs that are missing")
+            w("")
+            if not d["waiting"]:
+                w("None.")
+            for r in d["waiting"]:
+                w("- `%s` (%s, line %s): %s" % (r["name"] or r["short"], r["path"], r["line"], r["state"]))
+            w("")
+            w("## Axioms")
+            w("")
+            a = d["axioms"]
+            w(a["text"])
+            for n in a["declared"]:
+                w("- `%s` is declared as an axiom: assumed without proof." % n)
+            for b in a["beyond"]:
+                w("- `%s` rests on %s." % (b["name"], ", ".join("`%s`" % x for x in b["axioms"])))
+            w("")
+        if d["flags"]:
+            w("## Worth a look")
+            w("")
+            for f in d["flags"]:
+                w("- " + f["text"])
+                for i in f["items"]:
+                    w("  - " + i)
+            w("")
+        if d["listed"]:
+            w("## Every result of the project (%d)" % d["total"])
+            w("")
+            for f in d["every"]:
+                w("### " + f["path"])
+                w("")
+                for r in f["results"]:
+                    block(r)
+        return "\n".join(out).rstrip() + "\n"
+
+
+# --------------------------------------------------------------------------
 # The application
 # --------------------------------------------------------------------------
 
@@ -2708,6 +3975,8 @@ class App:
             return self.act("New file", lambda rec: self.new_file(rec, body.get("path"), body.get("add_import") is not False))
         if name == "logtoday":
             return self.act("Today's log", self.log_today)
+        if name == "review":
+            return self.act("Review", lambda rec: Review(self).run(rec))
         if name == "mathlib":
             return self.start_mathlib()
         return {"ok": False, "summary": "Unknown action."}
@@ -2965,7 +4234,7 @@ class App:
         fetch = dict(self.fetch_state)
         st = self.git.status()
         info = self.project_info(fetching=fetch["running"])
-        g = {"ok": st["ok"], "branch": st["branch"], "default": st.get("default"), "on_default": st.get("on_default"),
+        g = {"ok": st["ok"], "branch": st["branch"], "oid": st.get("oid"), "default": st.get("default"), "on_default": st.get("on_default"),
              "upstream": st["upstream"], "ahead": st["ahead"], "behind": st["behind"], "files": st["files"],
              "situation": st["situation"], "last_fetch": self.git.last_fetch, "identity": self.git.identity()}
         remote_sha = None

@@ -5,6 +5,7 @@ Run from the project folder:   python3 panel/tests/test_panel.py
 The Lean tests are skipped when the program `lake` is not on the PATH.
 A local folder stands in for GitHub, so nothing here touches the network.
 """
+import collections
 import http.server
 import json
 import os
@@ -56,7 +57,10 @@ class Sandbox:
             for name in ("Preview.lean", "lakefile.toml", "lake-manifest.json", "lean-toolchain", ".gitignore"):
                 shutil.copy(os.path.join(PROJECT, name), os.path.join(seed, name))
             shutil.copytree(os.path.join(PROJECT, "Preview"), os.path.join(seed, "Preview"))
-            shutil.copytree(os.path.join(PROJECT, "log"), os.path.join(seed, "log"))
+            # (without a log of today: the tests of Today's log make that file themselves)
+            today = time.strftime("%Y-%m-%d")
+            shutil.copytree(os.path.join(PROJECT, "log"), os.path.join(seed, "log"),
+                            ignore=lambda folder, names: [n for n in names if n.startswith(today)])
         else:
             with open(os.path.join(seed, "notes.md"), "w") as f:
                 f.write("first line\n")
@@ -693,6 +697,20 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("? input.value.trim() :", self.js)
         self.assertIn("branch: pick.name", self.js)
 
+    def test_version_0_9_4_has_its_places(self):
+        for word in ('data-act="review"', 'id="review"', 'id="reviewTitle"', 'id="reviewWhen"', 'id="reviewBody"', 'id="reviewCopyBtn"',
+                     'id="reviewAgainBtn"', 'id="reviewBackBtn"'):
+            self.assertIn(word, self.html)
+        for word in ('doAction("review")', "function renderReview()", "function resultCard(", "S.review.text", 'review: "review"', "S.goneWas",
+                     '"Now, as Lean reads it"', '"Before, as Lean read it"', "function reviewAge()"):
+            self.assertIn(word, self.js)
+        # Lean calls one of its kinds "constructor".  A table of the page that is looked up by kind must not
+        # answer with what every object of a browser carries under that name.
+        self.assertIn("Object.prototype.hasOwnProperty.call(table, k)", self.js)
+        self.assertNotIn("MANY[k] ||", self.js)
+        with open(os.path.join(PANEL_DIR, "page", "style.css"), "r", encoding="utf-8") as f:
+            self.assertIn("main.reviewing > #left", f.read())
+
     def test_version_0_9_3_has_its_places(self):
         for word in ('id="newFileBtn"', 'id="logBtn"', 'id="aboutBox"', 'id="aboutTitle"', 'id="about"'):
             self.assertIn(word, self.html)
@@ -1131,6 +1149,394 @@ class NewFileTests(unittest.TestCase):
         sh(["git", "commit", "-q", "-m", "Take the note out"], self.sb.work)
         self.assertEqual(self.app.git.elsewhere("notes.md"), [])
         self.assertIsNone(self.plan("notes.md")["caution"])
+
+
+def const(name, kind="theorem", rng=None, own=None, **more):
+    """One line of Lean's listing as the panel keeps it, for made-up projects."""
+    c = {"name": name, "user": name, "private": False, "module": "Demo", "kind": kind, "safety": "", "proj": False, "internal": False,
+         "own": own or (kind + ":t-" + name + (":v-" + name if kind in panel.DEF_LIKE else "")), "tu": [], "vu": [], "pu": [],
+         "sorry": False, "ctors": [], "sig": name + " : True", "doc": "", "axioms": [], "range": rng}
+    c.update(more)
+    return c
+
+
+DEMO = """namespace Demo
+
+/-- A thing with a point. -/
+structure Thing where
+  /-- the point -/
+  pt : Nat
+
+infixl:65 " ⋆ " => Nat.add
+
+/-- Twice. -/
+def twice (n : Nat) : Nat := n ⋆ n
+
+/-- Twice two is four. -/
+theorem twice_two :
+    twice 2 = 4 := by
+  rfl
+
+theorem later : twice 3 = 6 := sorry
+
+theorem last : twice 3 = 6 := later
+
+end Demo
+""".split("\n")
+
+
+def demo_listing():
+    """What Lean would say of DEMO: a structure with its field, a notation, a definition, three theorems."""
+    cs = [
+        const("Demo.Thing", "structure", [3, 0, 6, 10, 4, 10, 4, 15], ctors=["Demo.Thing.mk"], sig="Demo.Thing : Type", doc="A thing with a point."),
+        const("Demo.Thing.mk", "constructor", [4, 10, 4, 15, 4, 10, 4, 15], tu=["Demo.Thing"]),
+        const("Demo.Thing.rec", "recursor", [3, 0, 6, 10, 4, 10, 4, 15], tu=["Demo.Thing"]),
+        const("Demo.Thing.casesOn", "definition", [3, 0, 6, 10, 4, 10, 4, 15], internal=True, tu=["Demo.Thing"], vu=["Demo.Thing.rec"]),
+        const("Demo.Thing.ctorIdx", "definition", None, tu=["Demo.Thing"]),
+        const("Demo.Thing.pt", "definition", [6, 2, 6, 4, 6, 2, 6, 4], proj=True, tu=["Demo.Thing"], vu=["Demo.Thing"], sig="Demo.Thing.pt (self : Thing) : Nat", doc="the point"),
+        const("Demo.term_⋆_", "definition", [8, 0, 8, 28, 8, 0, 8, 28]),
+        const("Demo._aux_Demo___macroRules_Demo_term_⋆__1", "definition", [8, 0, 8, 28, 8, 0, 8, 28], internal=True),
+        const("Demo.twice", "definition", [10, 0, 11, 33, 11, 4, 11, 9], sig="Demo.twice (n : Nat) : Nat", doc="Twice."),
+        const("Demo.twice_two", "theorem", [13, 0, 16, 5, 14, 8, 14, 17], tu=["Demo.twice"], sig="Demo.twice_two : twice 2 = 4", doc="Twice two is four."),
+        const("Demo.later", "theorem", [18, 0, 18, 37, 18, 8, 18, 13], tu=["Demo.twice"], sorry=True, axioms=["sorryAx"], sig="Demo.later : twice 3 = 6"),
+        const("Demo.last", "theorem", [20, 0, 20, 36, 20, 8, 20, 12], tu=["Demo.twice"], pu=["Demo.later"], axioms=["sorryAx"], sig="Demo.last : twice 3 = 6"),
+    ]
+    listing = {"format": panel.REVIEW_FORMAT, "lean": "4.0.0", "read": ["Demo"], "files": {"Demo": "Demo.lean"},
+               "consts": {c["name"]: c for c in cs}, "failed": []}
+    listing["results"] = panel.Review.shape(listing, lambda path: DEMO)
+    return listing
+
+
+class MadeUpReview(panel.Review):
+    """A review whose files and changed places are given, so that the comparison can be tried without Git and Lean."""
+
+    def __init__(self, files, hunks, texts=None, old=None):
+        self.files_, self.hunks_, self.texts_, self.old_ = files, hunks, texts or {}, old or {}
+
+    def changed_files(self, st, base_sha):
+        return collections.OrderedDict(self.files_)
+
+    def hunks_of(self, base_sha, path, kind):
+        return self.hunks_.get(path, [])
+
+    def text_of(self, path):
+        return self.texts_.get(path, DEMO)
+
+    def old_text_of(self, sha, path):
+        return self.old_.get(path, DEMO)
+
+
+class ReviewTextTests(unittest.TestCase):
+    """Version 0.9.4: the parts of the review that need neither Lean nor a browser."""
+
+    def test_reading_a_lakefile(self):
+        t = panel.toml_tables('name = "x" # the name\nversion = "0.1.0"\ndefaultTargets = [\n  "A",\n  "B"\n]\n\n[leanOptions]\npp.unicode.fun = true\n'
+                              '[[require]]\nname = "mathlib"\nscope = "leanprover-community"\n\n[[lean_lib]]\nname = "A"\nsrcDir = \'src\'\nroots = ["A", "A2"]\n'
+                              '[[lean_exe]]\nname = "m"\nroot = "Main"\n')
+        self.assertEqual(t[0], ("", {"name": "x", "version": "0.1.0", "defaultTargets": ["A", "B"]}))
+        self.assertEqual(t[3], ("lean_lib", {"name": "A", "srcDir": "src", "roots": ["A", "A2"]}))
+        d = tempfile.mkdtemp(prefix="panel-test-")
+        try:
+            lay = lambda: panel.lake_layout(d)
+            self.assertEqual(lay(), {"libs": [], "found": False})
+            with open(os.path.join(d, "lakefile.toml"), "w", encoding="utf-8") as f:
+                f.write('name = "P"\ndefaultTargets = ["Preview"]\n\n[[lean_lib]]\nname = "Preview"\n\n[[lean_lib]]\nname = "Extra"\nsrcDir = "./more/"\nroots = ["Extra", "Tools"]\n')
+            self.assertEqual(lay()["libs"], [{"name": "Preview", "roots": ["Preview"], "src": "", "default": True},
+                                             {"name": "Extra", "roots": ["Extra", "Tools"], "src": "more", "default": False}])
+            # a program has one root file: the one named by `root`, else one named as the program
+            with open(os.path.join(d, "lakefile.toml"), "a", encoding="utf-8") as f:
+                f.write('\n[[lean_exe]]\nname = "run"\nroot = "Main"\n\n[[lean_exe]]\nname = "Preview"\n')
+            self.assertEqual(lay()["libs"][2:], [{"name": "run", "roots": ["Main"], "src": "", "default": False},
+                                                 {"name": "Preview", "roots": ["Preview"], "src": "", "default": True}])
+            os.unlink(os.path.join(d, "lakefile.toml"))
+            with open(os.path.join(d, "lakefile.lean"), "w", encoding="utf-8") as f:
+                f.write('import Lake\nopen Lake DSL\n\npackage «p» where\n  srcDir := "lean"\n\n-- lean_lib Commented\n@[default_target]\nlean_lib «My Lib» where\n'
+                        '  roots := #[`A, `B.C]\n\nlean_lib Other where\n  srcDir := "o"\n\nlean_exe run where\n  root := `Main\n')
+            self.assertEqual(lay()["libs"], [{"name": "My Lib", "roots": ["A", "B.C"], "src": "lean", "default": True},
+                                             {"name": "Other", "roots": ["Other"], "src": "lean/o", "default": False},
+                                             {"name": "run", "roots": ["Main"], "src": "lean", "default": False}])
+        finally:
+            shutil.rmtree(d)
+
+    def test_the_lean_files_of_a_project(self):
+        sb = Sandbox(with_project=True)
+        app = panel.App(sb.work)
+        try:
+            m = panel.Review(app).modules()
+            self.assertEqual(m, {"files": {"Preview": "Preview.lean", "Preview.LeftGroup": "Preview/LeftGroup.lean"}, "roots": ["Preview"]})
+            # a file that nobody imports is a file of the project all the same; the panel's own folder is not
+            os.makedirs(os.path.join(sb.work, "Other"))
+            sb.write("Other/First.lean", "theorem t : True := trivial\n")
+            sb.write("lakefile.lean", "-- not a module\n")
+            m = panel.Review(app).modules()
+            self.assertEqual(m["files"].get("Other.First"), "Other/First.lean")
+            self.assertNotIn("lakefile", m["files"])
+            self.assertEqual(m["roots"], ["Preview"])
+            self.assertFalse(any(p.startswith("panel/") for p in m["files"].values()))
+            # with no settings to read, the files at the top are where the check begins
+            os.unlink(os.path.join(sb.work, "lakefile.toml"))
+            os.unlink(os.path.join(sb.work, "lakefile.lean"))
+            self.assertEqual(panel.Review(app).modules()["roots"], ["Preview"])
+        finally:
+            app.shutdown()
+            sb.close()
+        self.assertEqual(panel.lean_module_text("Preview.LeftGroup"), "Preview.LeftGroup")
+        self.assertEqual(panel.lean_module_text("My Lib.A-1.B'"), "«My Lib».«A-1».B'")
+
+    def test_changed_places(self):
+        d = ("diff --git a/x.lean b/x.lean\nindex 1..2 100644\n--- a/x.lean\n+++ b/x.lean\n@@ -3 +3,2 @@ theorem t\n-old\n+new1\n+new2\n"
+             "@@ -10,2 +10,0 @@\n-a\n-b\n@@ -20,0 +19 @@\n+ins\n\\ No newline at end of file\n")
+        self.assertEqual(panel.parse_hunks(d), [
+            {"old": 3, "old_n": 1, "new": 3, "new_n": 2, "minus": ["old"], "plus": ["new1", "new2"]},
+            {"old": 10, "old_n": 2, "new": 10, "new_n": 0, "minus": ["a", "b"], "plus": []},
+            {"old": 20, "old_n": 0, "new": 19, "new_n": 1, "minus": [], "plus": ["ins"]}])
+        self.assertEqual(panel.parse_hunks(""), [])
+        # a line of the file that itself begins with --- or +++ is a line of the file
+        self.assertEqual(panel.parse_hunks("@@ -1 +1 @@\n--- a rule\n+++ another\n")[0]["minus"], [])
+
+    def test_where_a_statement_ends(self):
+        e = panel.statement_end
+        t = ["theorem foo (h : a = b := by simp) {s : Set (α × β)} -- := no", "    /- := -/ (x : \"a := b\") :", "    ∀ n, P n", "  | 0 => trivial", "  | n+1 => sorry"]
+        self.assertEqual(e(t, 0, 8, 4), (3, 2))                       # the first line that begins with |
+        self.assertEqual(e(["theorem t (x : Nat) :", "    x = x := by", "  rfl"], 0, 8, 2), (1, 10))
+        self.assertEqual(e(["class Op (G : Type u) where", "  op : G → G → G"], 0, 6, 1), (0, 22))
+        self.assertEqual(e(["def f : Nat :=", "  1"], 0, 4, 1), (0, 12))
+        self.assertEqual(e(["theorem t : somewhere = elsewhere := rfl"], 0, 8, 0), (0, 34))    # `where` inside a word is no end
+        self.assertIsNone(e(["axiom a : True"], 0, 6, 0))
+        self.assertIsNone(e(["theorem t /- := -/ : (a := b)"], 0, 8, 0))
+
+    def test_a_statement_set_line_by_line(self):
+        f = panel.flow_signature
+        self.assertEqual(f("Preview.idempotent_eq_e.{u} {G : Type u} [Op G] (assoc : ∀ (a b c : G), a ⊗ b ⊗ c = a ⊗ (b ⊗ c)) (e : G) (hx : x ⊗ x = x) : x = e"),
+                         ["Preview.idempotent_eq_e.{u}", "    {G : Type u}", "    [Op G]", "    (assoc : ∀ (a b c : G), a ⊗ b ⊗ c = a ⊗ (b ⊗ c))", "    (e : G)",
+                          "    (hx : x ⊗ x = x) :", "    x = e"])
+        long = "foo.{u_1, u_2} {α : Type u_1} ⦃β : Type u_2⦄ (f : α → β) (h : ∀ x : α, f x = f x) :\n  Function.Injective f → ⟨f, h⟩ = ⟨f, h⟩"
+        self.assertEqual(f(long), ["foo.{u_1, u_2}", "    {α : Type u_1}", "    ⦃β : Type u_2⦄", "    (f : α → β)", "    (h : ∀ x : α, f x = f x) :",
+                                   "    Function.Injective f → ⟨f, h⟩ = ⟨f, h⟩"])
+        for short in ("Nat.succ (n : ℕ) : ℕ", "G", "Nat.zero_lt_one : 0 < 1", "h : a = b"):
+            self.assertEqual(f(short), [short])
+        # nothing but the breaks changes
+        self.assertEqual(" ".join(x.strip() for x in f(long)), " ".join(long.split()))
+
+    def test_results_from_leans_lines(self):
+        listing = demo_listing()
+        got = [(r["kind"], r["name"], r["line"], r["start"], r["end"], r["status"]) for r in listing["results"]]
+        self.assertEqual(got, [("structure", "Demo.Thing", 4, 3, 6, "proved"), ("field", "Demo.Thing.pt", 6, 6, 6, "proved"),
+                               ("notation", None, 8, 8, 8, "notation"), ("definition", "Demo.twice", 11, 10, 11, "proved"),
+                               ("theorem", "Demo.twice_two", 14, 13, 16, "proved"), ("theorem", "Demo.later", 18, 18, 18, "open"),
+                               ("theorem", "Demo.last", 20, 20, 20, "rests")])
+        by = {r["name"] or "notation": r for r in listing["results"]}
+        # what Lean makes beside a structure stays with it, and its own constructor is not shown apart
+        self.assertEqual(by["Demo.Thing"]["consts"], ["Demo.Thing", "Demo.Thing.casesOn", "Demo.Thing.mk", "Demo.Thing.rec"])
+        self.assertEqual(by["Demo.Thing"]["also"], [])
+        self.assertEqual(listing["owner"]["Demo.Thing.ctorIdx"], "Demo.Thing")          # no place in the file: by its name
+        self.assertEqual(listing["owner"]["Demo.Thing.rec"], "Demo.Thing")
+        # a notation is shown as it is written
+        self.assertEqual((by["notation"]["id"], by["notation"]["sig"], by["notation"]["kw"]),
+                         ('notation infixl:65 " ⋆ " => Nat.add', 'infixl:65 " ⋆ " => Nat.add', "infixl"))
+        self.assertEqual(by["Demo.twice"]["kw"], "def")
+        # the states, in the words of the list of results
+        words = panel.Review.state_words
+        self.assertEqual([words(r) for r in listing["results"]],
+                         ["Complete · no axioms", "Complete · no axioms", "", "Complete · no axioms", "Proved · no axioms",
+                          "Open: proof missing", "Rests on Demo.later"])
+        self.assertEqual(words({"status": "axioms", "kind": "theorem", "extra": ["Demo.ax"]}), "Rests on the assumption Demo.ax")
+        self.assertEqual(words({"status": "proved", "kind": "theorem", "axioms": ["propext"]}), "Proved · standard axioms only")
+        # what a statement rests on: through definitions, not through proofs unless asked
+        reach = panel.Review.reach
+        self.assertEqual(reach(listing["consts"], "Demo.last"), {"Demo.last", "Demo.twice"})
+        self.assertEqual(reach(listing["consts"], "Demo.last", proofs=True), {"Demo.last", "Demo.twice", "Demo.later"})
+        self.assertEqual(reach(listing["consts"], "Demo.Thing.pt"), {"Demo.Thing.pt", "Demo.Thing", "Demo.Thing.mk"})
+
+    def test_comparing_as_lean_holds_the_results(self):
+        base = demo_listing()
+        new = demo_listing()
+        c = new["consts"]
+        c["Demo.twice"]["own"] = "definition:t-Demo.twice:v-CHANGED"                 # the body of the definition
+        c["Demo.later"]["own"] = "theorem:t-CHANGED"                                 # a statement
+        c["Demo.later"]["sig"] = "Demo.later : twice 3 = 7"
+        c["Demo.twice_two"]["doc"] = "Twice two makes four."                         # a comment
+        del c["Demo.last"]                                                           # a result taken out
+        c["Demo.fresh"] = const("Demo.fresh", "theorem", [20, 0, 20, 30, 20, 8, 20, 13], tu=["Demo.Thing"])     # and a new one in its place
+        new["results"] = panel.Review.shape(new, lambda path: DEMO)
+        hunks = {"Demo.lean": [
+            {"old": 1, "old_n": 1, "new": 1, "new_n": 1, "minus": ["namespace Demo"], "plus": ["namespace Demo   -- a remark"]},       # outside every result
+            {"old": 11, "old_n": 1, "new": 11, "new_n": 1, "minus": ["def twice (n : Nat) : Nat := n ⋆ n"], "plus": ["def twice (n : Nat) : Nat := n ⋆ n ⋆ 0"]},
+            {"old": 13, "old_n": 1, "new": 13, "new_n": 1, "minus": ["/-- Twice two is four. -/"], "plus": ["/-- Twice two makes four. -/"]},
+            {"old": 16, "old_n": 1, "new": 16, "new_n": 1, "minus": ["  rfl"], "plus": ["  decide"]},
+            {"old": 18, "old_n": 1, "new": 18, "new_n": 1, "minus": ["theorem later : twice 3 = 6 := sorry"], "plus": ["theorem later : twice 3 = 7 := sorry"]},
+            {"old": 20, "old_n": 1, "new": 20, "new_n": 1, "minus": ["theorem last : twice 3 = 6 := later"], "plus": ["theorem fresh : True := trivial"]}]}
+        out = MadeUpReview({"Demo.lean": "changed", "lakefile.toml": "changed", "log/x.md": "new", ".github/workflows/build.yml": "changed"}, hunks) \
+            .compare(new, {"files": []}, "abc", base)
+        self.assertTrue(out["exact"])
+        names = lambda key: [r["name"] or r["short"] for r in out[key]]
+        self.assertEqual(names("added"), ["Demo.fresh"])
+        self.assertEqual(names("changed"), ["Demo.twice", "Demo.later"])
+        self.assertEqual(names("removed"), ["Demo.last"])
+        # the theorem whose own lines were not touched in their statement, but whose definition changed
+        self.assertEqual([(r["name"], r["why"]) for r in out["rests"]], [("Demo.twice_two", ["Demo.twice"])])
+        twice, later = out["changed"]
+        self.assertEqual((twice["what"], twice["used_by"], twice["before"]["sig"] == twice["sig"]), ("body", ["Demo.twice_two"], True))
+        self.assertEqual(twice["places"][0]["minus"], ["def twice (n : Nat) : Nat := n ⋆ n"])
+        self.assertEqual((later["what"], later["before"]["sig"], later["sig"]), ("statement", "Demo.later : twice 3 = 6", "Demo.later : twice 3 = 7"))
+        self.assertEqual(out["comments"], [{"name": "Demo.twice_two", "path": "Demo.lean", "line": 14, "before": "Twice two is four.", "after": "Twice two makes four."}])
+        self.assertEqual(out["quiet"], [])                                           # twice_two is listed already, as resting on a change
+        self.assertEqual(out["removed"][0]["status"], None)
+        # the line that belongs to no result is not lost
+        self.assertEqual(out["lines"], [{"path": "Demo.lean", "kind": "changed", "places": [
+            {"at": 1, "minus": ["namespace Demo"], "plus": ["namespace Demo   -- a remark"], "more": 0}]}])
+        self.assertEqual([(f["path"], f["group"]) for f in out["files"]],
+                         [("lakefile.toml", "settings"), (".github/workflows/build.yml", "workflow"), ("Demo.lean", "lean"), ("log/x.md", "other")])
+        # a proof alone: the same to Lean, and said so
+        new2 = demo_listing()
+        out = MadeUpReview({"Demo.lean": "changed"}, {"Demo.lean": [hunks["Demo.lean"][3]]}).compare(new2, {"files": []}, "abc", base)
+        self.assertEqual((out["added"], out["changed"], out["rests"], out["removed"], out["comments"], out["lines"]), ([], [], [], [], [], []))
+        self.assertEqual(out["quiet"], [{"name": "Demo.twice_two", "path": "Demo.lean", "line": 14, "what": "proof"}])
+        # nothing touched and nothing different: nothing to say, whatever Git lists
+        out = MadeUpReview({"README.md": "changed"}, {}).compare(demo_listing(), {"files": []}, "abc", base)
+        self.assertEqual([len(out[k]) for k in ("added", "changed", "rests", "removed", "quiet", "comments", "lines")], [0] * 7)
+        # a changed constructor is a change of the structure, though Lean prints the structure as before
+        new3 = demo_listing()
+        new3["consts"]["Demo.Thing.mk"]["own"] = "constructor:t-CHANGED"
+        out = MadeUpReview({"Demo.lean": "changed"}, {}).compare(new3, {"files": []}, "abc", base)
+        self.assertEqual([(r["name"], r["what"]) for r in out["changed"]], [("Demo.Thing", "parts")])
+        self.assertEqual([(r["name"], r["why"]) for r in out["rests"]], [("Demo.Thing.pt", ["Demo.Thing"])])
+
+    def test_comparing_by_the_text_alone(self):
+        new = demo_listing()
+        old = list(DEMO)
+        old[10] = "def twice (n : Nat) : Nat := n + n"
+        old[17] = "theorem later : twice 3 = 5 := sorry"
+        old[19] = "theorem gone : True := trivial"
+        hunks = {"Demo.lean": [
+            {"old": 11, "old_n": 1, "new": 11, "new_n": 1, "minus": [old[10]], "plus": [DEMO[10]]},
+            {"old": 13, "old_n": 1, "new": 13, "new_n": 1, "minus": ["/-- Twice two. -/"], "plus": [DEMO[12]]},
+            {"old": 16, "old_n": 1, "new": 16, "new_n": 1, "minus": ["  decide"], "plus": ["  rfl"]},
+            {"old": 18, "old_n": 1, "new": 18, "new_n": 1, "minus": [old[17]], "plus": [DEMO[17]]},
+            {"old": 20, "old_n": 1, "new": 20, "new_n": 1, "minus": [old[19]], "plus": [DEMO[19]]}]}
+        out = MadeUpReview({"Demo.lean": "changed"}, hunks, old={"Demo.lean": old}).compare(new, {"files": []}, "abc", None)
+        self.assertFalse(out["exact"])
+        names = lambda key: [r["name"] or r["short"] for r in out[key]]
+        self.assertEqual(names("added"), ["Demo.last"])                        # no such name in the old text
+        self.assertEqual(names("changed"), ["Demo.twice", "Demo.later"])
+        self.assertEqual([r["what"] for r in out["changed"]], ["text", "text"])
+        self.assertEqual(names("removed"), ["gone"])
+        self.assertEqual([(r["name"], r["why"]) for r in out["rests"]], [("Demo.twice_two", ["Demo.twice"])])
+        self.assertEqual(out["quiet"], [])                                       # twice_two: its proof changed too, but it is listed already
+        self.assertEqual([(m["name"], m["before"], m["after"]) for m in out["comments"]],
+                         [("Demo.twice_two", "/-- Twice two. -/", "/-- Twice two is four. -/")])
+        # a proof alone
+        out = MadeUpReview({"Demo.lean": "changed"}, {"Demo.lean": [hunks["Demo.lean"][2]]}, old={"Demo.lean": old}).compare(new, {"files": []}, "abc", None)
+        self.assertEqual((names("changed"), out["quiet"]), ([], [{"name": "Demo.twice_two", "path": "Demo.lean", "line": 14, "what": "proof"}]))
+        # a file that is new: all it states is new
+        out = MadeUpReview({"Demo.lean": "new"}, {"Demo.lean": [{"old": 0, "old_n": 0, "new": 1, "new_n": len(DEMO), "minus": [], "plus": list(DEMO)}]}) \
+            .compare(new, {"files": []}, "abc", None)
+        self.assertEqual(len(out["added"]), 7)
+        self.assertEqual([p["plus"] for p in out["lines"][0]["places"]], [["namespace Demo", "end Demo"]])
+        # without Lean's listing (its check fails) the changed lines are still all there
+        out = MadeUpReview({"Demo.lean": "changed"}, hunks, old={"Demo.lean": old}).compare(None, {"files": []}, "abc", None)
+        self.assertEqual(sum(len(p["plus"]) for p in out["lines"][0]["places"]), 5)
+        self.assertEqual([len(out[k]) for k in ("added", "changed", "rests", "removed")], [0, 0, 0, 0])
+
+    def test_the_listings_the_panel_keeps(self):
+        sb = Sandbox(with_project=True)
+        app = panel.App(sb.work)
+        try:
+            rv = panel.Review(app)
+            # where Git leaves the folder .lake alone and it is there, the listings go into it
+            self.assertTrue(rv.keep_dir().startswith(tempfile.gettempdir()))
+            os.makedirs(os.path.join(sb.work, ".lake"))
+            self.assertEqual(rv.keep_dir(), os.path.join(app.root, ".lake", "panel-review"))
+            tree = rv.tree_of("HEAD")
+            self.assertRegex(tree, r"^[0-9a-f]{40}$")
+            self.assertIsNone(rv.tree_of("no-such-branch"))
+            self.assertIsNone(rv.kept(tree))
+            self.assertTrue(rv.keep(tree, demo_listing()))
+            got = rv.kept(tree)
+            self.assertEqual((got["tree"], got["lean"], sorted(got["consts"]) == sorted(demo_listing()["consts"])), (tree, "4.0.0", True))
+            self.assertEqual(sh(["git", "status", "--porcelain"], sb.work), "")          # nothing Git would record
+            # a listing of another make, or a damaged one, counts as none
+            path = os.path.join(rv.keep_dir(), "%s-f%d.json" % (tree, panel.REVIEW_FORMAT))
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{not json")
+            self.assertIsNone(rv.kept(tree))
+            # only so many are kept, the newest; and nothing else in the folder is touched
+            with open(os.path.join(rv.keep_dir(), "notes.txt"), "w") as f:
+                f.write("mine")
+            for i in range(panel.REVIEW_KEEP + 5):
+                name = "%040x" % i
+                self.assertTrue(rv.keep(name, demo_listing()))
+                os.utime(os.path.join(rv.keep_dir(), "%s-f%d.json" % (name, panel.REVIEW_FORMAT)), (1000 + i, 1000 + i))
+            rv.keep("%040x" % 999, demo_listing())
+            left = sorted(os.listdir(rv.keep_dir()))
+            self.assertEqual(len([x for x in left if x.endswith(".json")]), panel.REVIEW_KEEP)
+            self.assertIn("notes.txt", left)
+            self.assertIsNone(rv.kept("%040x" % 0))
+            self.assertIsNotNone(rv.kept("%040x" % (panel.REVIEW_KEEP + 4)))
+        finally:
+            app.shutdown()
+            sb.close()
+
+    def test_no_review_while_git_is_in_a_state_the_panel_does_not_handle(self):
+        sb = Sandbox(with_project=True)
+        app = panel.App(sb.work)
+        try:
+            sh(["git", "checkout", "-q", "--detach"], sb.work)
+            r = app.do_action({"name": "review"})
+            self.assertFalse(r["ok"])
+            self.assertTrue(r["summary"].startswith("No review was made. The project is not on any branch"), r["summary"])
+            self.assertNotIn("review", r)
+            self.assertEqual(r["state"]["activity"][-1]["commands"], [])               # and nothing was run for it
+        finally:
+            app.shutdown()
+            sb.close()
+
+    def test_the_review_as_text(self):
+        new = demo_listing()
+        res = [panel.Review.view(r, state=panel.Review.state_words(r)) for r in new["results"]]
+        d = {"made": 0, "panel": "0.9.4 (30 December 2026)", "project": "Demo", "by": "Larry Tester", "branch": "work", "default": "main",
+             "on_default": False, "head": "abc1234", "base": "def5678", "mode": "exact", "built": True, "listed": True,
+             "state": [{"kind": "ok", "text": "Lean's check passes."}, {"kind": "warn", "text": "1 result is not finished."}],
+             "changes": {"exact": True, "added": [dict(res[4], used_by=[])],
+                         "changed": [dict(res[3], before={"sig": res[3]["sig"], "doc": "", "kind": "definition"}, what="body", used_by=["Demo.twice_two"],
+                                          places=[{"at": 11, "minus": ["def twice (n : Nat) : Nat := n + n"], "plus": [DEMO[10]], "more": 0}])],
+                         "rests": [dict(res[6], why=["Demo.twice"])], "removed": [],
+                         "quiet": [{"name": "Demo.later", "path": "Demo.lean", "line": 18, "what": "proof"}], "comments": [],
+                         "lines": [{"path": "Demo.lean", "kind": "changed", "places": [{"at": 1, "minus": [], "plus": ["set_option autoImplicit true"], "more": 0}]}],
+                         "files": [{"path": "Demo.lean", "kind": "changed", "group": "lean"}, {"path": "log/x.md", "kind": "new", "group": "other"}]},
+             "waiting": [res[5], res[6]], "axioms": {"text": "No result rests on an axiom.", "declared": [], "beyond": [], "standard": []},
+             "flags": [{"kind": "warn", "text": "New or changed set_option lines.", "items": ["Demo.lean, line 1: set_option autoImplicit true"]}],
+             "every": [{"path": "Demo.lean", "results": res}], "counts": {"theorem": 3}, "total": 7}
+        t = panel.Review.text(d)
+        for piece in ("# Review of the branch work against main\n", "Project Demo, change abc1234. Made ", " by the Lean panel 0.9.4 for Larry Tester.",
+                      "## The state of things\n\n- [ok] Lean's check passes.\n- [LOOK] 1 result is not finished.\n",
+                      "## What this branch changes\n\nCompared result by result, as Lean holds them.\n",
+                      "### New (1)\n\n**theorem `Demo.twice_two`** (Demo.lean, line 14) · Proved · no axioms\n\n> Twice two is four.\n\n```lean\nDemo.twice_two : twice 2 = 4\n```\n",
+                      "### Changed (1)\n\n**definition `Demo.twice`**", "Lean prints its statement as before. What changed is its body: what it is defined to be.",
+                      "```diff\n@@ line 11 @@\n-def twice (n : Nat) : Nat := n + n\n+def twice (n : Nat) : Nat := n ⋆ n\n```",
+                      "These rest on it, their wording unchanged: `Demo.twice_two`.",
+                      "### Wording unchanged, resting on something changed (1)", "It rests on: `Demo.twice`.",
+                      "Proof changed, statement the same: `Demo.later`.",
+                      "### Other changed lines in Lean files", "+set_option autoImplicit true", "### Other files\n\n- log/x.md (new)\n",
+                      "## Proofs that are missing\n\n- `Demo.later` (Demo.lean, line 18): Open: proof missing\n- `Demo.last` (Demo.lean, line 20): Rests on Demo.later\n",
+                      "## Axioms\n\nNo result rests on an axiom.\n", "## Worth a look\n\n- New or changed set_option lines.\n  - Demo.lean, line 1: set_option autoImplicit true\n",
+                      "## Every result of the project (7)\n\n### Demo.lean\n\n**structure `Demo.Thing`**",
+                      "**notation** (Demo.lean, line 8)\n\n```lean\ninfixl:65 \" ⋆ \" => Nat.add\n```"):
+            self.assertIn(piece, t)
+        self.assertTrue(t.endswith("```\n"))
+        self.assertNotIn("Now, as Lean reads it", t)          # the definition's statement is printed as before: one form is shown
+        # a statement that reads differently is shown twice, each form with its label
+        was = "Demo.twice_two : twice 2 = 5"
+        d["changes"]["changed"] = [dict(res[4], before={"sig": was, "doc": "", "kind": "theorem"}, what="statement", used_by=[], places=[])]
+        t = panel.Review.text(d)
+        self.assertIn("**theorem `Demo.twice_two`** (Demo.lean, line 14) · Proved · no axioms\n\n> Twice two is four.\n\nNow, as Lean reads it:\n\n"
+                      "```lean\nDemo.twice_two : twice 2 = 4\n```\n\nBefore, as Lean read it:\n\n```lean\nDemo.twice_two : twice 2 = 5\n```\n", t)
+        # a review without Lean's listing says what there is to say and no more
+        d.update(listed=False, changes=None, waiting=[], axioms=None, flags=[], every=[], total=0, mode="none", on_default=True, branch="main")
+        t = panel.Review.text(d)
+        self.assertTrue(t.startswith("# Review of main\n"))
+        self.assertNotIn("## Every result", t)
+        self.assertNotIn("## Axioms", t)
 
 
 class AnswerTests(unittest.TestCase):
@@ -2491,6 +2897,271 @@ theorem calc_demo (a b c : Nat) (h1 : a = b) (h2 : b = c) : a = c :=
 
 end Lab
 """
+
+
+SQUARE = """import Preview.LeftGroup
+
+/-! Squares, for a trial of the review. -/
+
+namespace Preview
+
+universe u
+
+variable {G : Type u} [Op G]
+
+/-- The square of an element. -/
+def sq (x : G) : G := x ⊗ x
+
+/-- An element that is its own square is the identity. -/
+theorem sq_eq_self
+    (assoc : ∀ a b c : G, (a ⊗ b) ⊗ c = a ⊗ (b ⊗ c))
+    (e : G)
+    (left_id : ∀ g : G, e ⊗ g = g)
+    (left_inv : ∀ g : G, ∃ g' : G, g' ⊗ g = e)
+    (x : G) (hx : sq x = x) :
+    x = e :=
+  idempotent_eq_e assoc e left_id left_inv x hx
+
+/-- The identity is its own square. -/
+theorem sq_e (e : G) (left_id : ∀ g : G, e ⊗ g = g) : sq e = e :=
+  left_id e
+
+end Preview
+"""
+
+
+@unittest.skipUnless(HAVE_LAKE, "Lean (the program lake) is not installed")
+class ReviewLeanTests(unittest.TestCase):
+    """Version 0.9.4: the review, with Lean itself listing the results."""
+
+    def setUp(self):
+        self.sb = Sandbox(with_project=True)
+        self.app = panel.App(self.sb.work)
+
+    def tearDown(self):
+        self.app.shutdown()
+        self.sb.close()
+
+    def review(self):
+        r = self.app.do_action({"name": "review"})
+        self.assertTrue(r["ok"], r["summary"])
+        self.assertEqual(self.app.errors, collections.deque(maxlen=20))
+        return r, r["review"]
+
+    def swap(self, path, old, new):
+        text = self.sb.read(path)
+        self.assertEqual(text.count(old), 1, (path, old))
+        self.sb.write(path, text.replace(old, new))
+
+    def names(self, d, key):
+        return [x["name"] or x["short"] for x in d["changes"][key]]
+
+    def test_main_then_a_branch_then_changes(self):
+        work = self.sb.work
+        # ---- main as it stands: nothing to compare, every result listed, and the listing kept ----
+        r, d = self.review()
+        self.assertEqual(r["summary"], "Review made of the project: 7 results. No proof is missing.")
+        self.assertEqual((d["mode"], d["base"], d["changes"], d["listed"], d["built"], d["kept"], d["total"]), ("none", None, None, True, True, True, 7))
+        self.assertEqual(dict(d["counts"]), {"class": 1, "field": 1, "notation": 1, "theorem": 4})
+        every = d["every"][0]
+        self.assertEqual((len(d["every"]), every["path"]), (1, "Preview/LeftGroup.lean"))
+        self.assertEqual([(x["kind"], x["name"], x["line"], x["state"]) for x in every["results"]], [
+            ("class", "Preview.Op", 18, "Complete · no axioms"), ("field", "Preview.Op.op", 20, "Complete · no axioms"),
+            ("notation", None, 22, ""), ("theorem", "Preview.idempotent_eq_e", 27, "Proved · no axioms"),
+            ("theorem", "Preview.left_inv_is_right_inv", 43, "Proved · no axioms"), ("theorem", "Preview.e_is_right_id", 59, "Proved · no axioms"),
+            ("theorem", "Preview.left_group", 75, "Proved · no axioms")])
+        first = every["results"][3]
+        # the statement as Lean reads it: the variables of the file written out, the names of its own namespace short
+        self.assertTrue(first["sig"].startswith("Preview.idempotent_eq_e.{u} {G : Type u} [Op G] (assoc : ∀ (a b c : G), a ⊗ b ⊗ c = a ⊗ (b ⊗ c))"), first["sig"])
+        self.assertTrue(first["sig"].endswith("(hx : x ⊗ x = x) : x = e"))
+        self.assertEqual(first["doc"], "Lemma 1.  If `x ⊗ x = x` then `x = e`.")
+        self.assertEqual(every["results"][2]["sig"], 'infixl:70 " ⊗ " => Op.op')
+        self.assertEqual([l["kind"] for l in d["state"]][:3], ["ok", "ok", "info"])
+        self.assertIn("This is main as it stands on this Mac.", d["state"][2]["text"])
+        self.assertEqual((d["waiting"], d["flags"], d["axioms"]["text"]), ([], [], "No result rests on an axiom."))
+        self.assertIn("## Every result of the project (7)", d["text"])
+        # what was run: Lean's check, then the panel's own Lean program; and nothing of it is left in the project
+        cmds = [c["cmd"] for c in r["state"]["activity"][-1]["commands"]]
+        self.assertEqual(cmds[0], "lake build")
+        self.assertTrue(cmds[1].startswith("lake env lean PanelReview.lean"), cmds)
+        self.assertEqual(sh(["git", "status", "--porcelain"], work), "")
+        self.assertFalse([x for x in os.listdir(tempfile.gettempdir()) if x.startswith("lean-panel-review-") and
+                          os.path.isdir(os.path.join(tempfile.gettempdir(), x)) and "PanelReview.lean" in os.listdir(os.path.join(tempfile.gettempdir(), x))])
+        rv = panel.Review(self.app)
+        self.assertIsNotNone(rv.kept(rv.tree_of("HEAD")))
+
+        # ---- a branch that adds a file and a lemma: compared as Lean holds the results ----
+        sh(["git", "checkout", "-q", "-b", "squares"], work)
+        self.sb.write("Preview/Square.lean", SQUARE)
+        self.swap("Preview.lean", "import Preview.LeftGroup\n", "import Preview.LeftGroup\nimport Preview.Square\n")
+        self.swap("Preview/LeftGroup.lean", "/-- Theorem.  A semigroup with a left identity",
+                  "/-- Lemma 4.  A left identity and a right identity are equal. -/\n"
+                  "theorem left_id_unique (e e' : G) (h : ∀ g : G, e ⊗ g = g) (h' : ∀ g : G, g ⊗ e' = g) : e = e' := by\n"
+                  "  calc e = e ⊗ e' := (h' e).symm\n    _ = e' := h e'\n\n/-- Theorem.  A semigroup with a left identity")
+        sh(["git", "add", "-A"], work)
+        sh(["git", "commit", "-q", "-m", "Squares"], work)
+        r, d = self.review()
+        self.assertEqual(r["summary"], "Review made of the branch squares against main: 11 results (4 new). No proof is missing.")
+        self.assertEqual((d["mode"], d["kept"], d["changes"]["exact"]), ("exact", True, True))
+        self.assertEqual(self.names(d, "added"), ["Preview.left_id_unique", "Preview.sq", "Preview.sq_eq_self", "Preview.sq_e"])
+        self.assertEqual([len(d["changes"][k]) for k in ("changed", "rests", "removed", "quiet", "comments")], [0, 0, 0, 0, 0])
+        # the lines between the results are not lost: the import, and the frame of the new file
+        lines = {f["path"]: [l for p in f["places"] for l in p["plus"]] for f in d["changes"]["lines"]}
+        self.assertEqual(lines["Preview.lean"], ["import Preview.Square"])
+        self.assertEqual(lines["Preview/Square.lean"], ["import Preview.LeftGroup", "/-! Squares, for a trial of the review. -/", "namespace Preview",
+                                                        "universe u", "variable {G : Type u} [Op G]", "end Preview"])
+        self.assertNotIn("Preview/LeftGroup.lean", lines)
+        self.assertIn("Compared with main where this branch left it", d["state"][2]["text"])
+        self.assertTrue(any(l["text"] == "This branch is on this Mac only. GitHub does not have it." for l in d["state"]))
+        base_tree = rv.tree_of("HEAD")
+        # the branch goes into main, as GitHub would merge it: main then holds what the branch held, and its listing serves
+        sh(["git", "checkout", "-q", "main"], work)
+        sh(["git", "merge", "-q", "--no-ff", "-m", "Merge squares", "squares"], work)
+        sh(["git", "push", "-q", "origin", "main"], work)
+        self.assertEqual(rv.tree_of("HEAD"), base_tree)
+        # the branch itself, once it is in main: nothing of its own is left to compare
+        sh(["git", "checkout", "-q", "squares"], work)
+        r, d = self.review()
+        self.assertEqual((d["mode"], d["changes"], d["total"]), ("none", None, 11))
+        said = " ".join(l["text"] for l in d["state"])
+        self.assertIn("This branch holds nothing that main does not hold.", said)
+        self.assertIn("main has moved on by 1 change since. This page lists the branch, not main.", said)
+        sh(["git", "checkout", "-q", "main"], work)
+
+        # ---- further changes, not recorded: a definition, a statement, a proof, a comment, a result taken out ----
+        self.swap("Preview/Square.lean", "def sq (x : G) : G := x ⊗ x\n", "def sq (x : G) : G := x ⊗ x ⊗ x\n")
+        self.swap("Preview/Square.lean", "  idempotent_eq_e assoc e left_id left_inv x hx\n", "  sorry\n")
+        text = self.sb.read("Preview/Square.lean")
+        self.sb.write("Preview/Square.lean", text[:text.index("/-- The identity is its own square. -/")] + text[text.index("end Preview"):])
+        self.swap("Preview/Square.lean", "universe u\n", "universe u\n\nset_option autoImplicit false\n")
+        self.swap("Preview/LeftGroup.lean", ": e = e' := by\n  calc e = e ⊗ e' := (h' e).symm\n    _ = e' := h e'\n",
+                  ": e' = e := by\n  calc e' = e ⊗ e' := (h e').symm\n    _ = e := h' e\n")
+        self.swap("Preview/LeftGroup.lean", "    _ = g                    := left_id g\n", "    _ = g                    := by rw [left_id g]\n")
+        self.swap("Preview/LeftGroup.lean", "/-- Lemma 2.  A left inverse is also a right inverse. -/", "/-- Lemma 2.  Every left inverse is a right inverse. -/")
+        r, d = self.review()
+        c = d["changes"]
+        self.assertEqual((d["mode"], d["kept"], c["exact"]), ("exact", False, True))
+        self.assertEqual(r["summary"], "Review made of the project: 10 results (2 changed, 1 resting on a change, 1 removed). 1 not finished.")
+        self.assertEqual(self.names(d, "changed"), ["Preview.left_id_unique", "Preview.sq"])
+        unique, sq = c["changed"]
+        self.assertEqual((unique["what"], unique["before"]["sig"].endswith(": e = e'"), unique["sig"].endswith(": e' = e")), ("statement", True, True))
+        self.assertEqual((sq["what"], sq["before"]["sig"] == sq["sig"], sq["used_by"]), ("body", True, ["Preview.sq_eq_self"]))
+        self.assertEqual(sq["places"][0]["minus"], ["def sq (x : G) : G := x ⊗ x"])
+        self.assertEqual(sq["places"][0]["plus"], ["def sq (x : G) : G := x ⊗ x ⊗ x"])
+        self.assertEqual([(x["name"], x["why"], x["state"]) for x in c["rests"]], [("Preview.sq_eq_self", ["Preview.sq"], "Open: proof missing")])
+        self.assertEqual(self.names(d, "removed"), ["Preview.sq_e"])
+        self.assertEqual(c["quiet"], [{"name": "Preview.e_is_right_id", "path": "Preview/LeftGroup.lean", "line": 59, "what": "proof"}])
+        self.assertEqual([(m["name"], m["before"], m["after"]) for m in c["comments"]],
+                         [("Preview.left_inv_is_right_inv", "Lemma 2.  A left inverse is also a right inverse.", "Lemma 2.  Every left inverse is a right inverse.")])
+        self.assertEqual([(f["path"], [p["plus"] for p in f["places"]]) for f in c["lines"]], [("Preview/Square.lean", [["set_option autoImplicit false"]])])
+        self.assertEqual([(x["name"], x["state"]) for x in d["waiting"]], [("Preview.sq_eq_self", "Open: proof missing")])
+        self.assertEqual([f["items"] for f in d["flags"] if "set_option" in f["text"]], [["Preview/Square.lean, line 9: set_option autoImplicit false"]])
+        said = " ".join(l["text"] for l in d["state"])
+        self.assertIn("1 result is not finished", said)
+        self.assertIn("2 files on this Mac are changed and not recorded.", said)
+        self.assertIn("Compared with main as last recorded", said)
+        for piece in ("### Changed (2)", "Now, as Lean reads it:", "Before, as Lean read it:", "Lean prints its statement as before. What changed is its body",
+                      "These rest on it, their wording unchanged: `Preview.sq_eq_self`.", "It rests on: `Preview.sq`.", "### Removed (1)",
+                      "Proof changed, statement the same: `Preview.e_is_right_id`.", "+set_option autoImplicit false",
+                      "- `Preview.sq_eq_self` (Preview/Square.lean, line 17): Open: proof missing"):
+            self.assertIn(piece, d["text"])
+
+        # ---- the same, when Lean's reading of main is not kept: by the text, and said so ----
+        os.unlink(os.path.join(rv.keep_dir(), "%s-f%d.json" % (base_tree, panel.REVIEW_FORMAT)))
+        r, d = self.review()
+        c = d["changes"]
+        self.assertEqual((d["mode"], c["exact"]), ("text", False))
+        self.assertEqual(self.names(d, "changed"), ["Preview.left_id_unique", "Preview.sq"])
+        self.assertEqual([x["what"] for x in c["changed"]], ["text", "text"])
+        self.assertEqual([(x["name"], x["why"]) for x in c["rests"]], [("Preview.sq_eq_self", ["Preview.sq"])])
+        self.assertEqual(self.names(d, "removed"), ["sq_e"])
+        self.assertEqual([q["name"] for q in c["quiet"]], ["Preview.e_is_right_id"])
+        self.assertEqual([m["name"] for m in c["comments"]], ["Preview.left_inv_is_right_inv"])
+        self.assertTrue(any(l["kind"] == "warn" and "by the text of the files only" in l["text"] and "For the exact comparison:" in l["text"] for l in d["state"]))
+
+        # ---- a variable line alone: no statement is touched, and Lean reads three of them differently ----
+        sh(["git", "checkout", "-q", "--", "."], work)
+        r, d = self.review()                                         # main once more, clean: its listing is kept again
+        self.assertEqual((d["mode"], d["kept"], d["total"]), ("none", True, 11))
+        self.swap("Preview/Square.lean", "variable {G : Type u} [Op G]\n", "variable {G : Type} [Op G]\n")
+        r, d = self.review()
+        c = d["changes"]
+        self.assertEqual((d["mode"], self.names(d, "changed"), [x["what"] for x in c["changed"]]),
+                         ("exact", ["Preview.sq", "Preview.sq_eq_self", "Preview.sq_e"], ["statement"] * 3))
+        self.assertEqual([x["places"] for x in c["changed"]], [[], [], []])
+        self.assertTrue(c["changed"][0]["before"]["sig"].startswith("Preview.sq.{u} {G : Type u}"))
+        self.assertTrue(c["changed"][0]["sig"].startswith("Preview.sq {G : Type}"))
+        self.assertEqual([(f["path"], f["places"][0]["minus"], f["places"][0]["plus"]) for f in c["lines"]],
+                         [("Preview/Square.lean", ["variable {G : Type u} [Op G]"], ["variable {G : Type} [Op G]"])])
+        self.assertEqual((c["rests"], c["quiet"], c["removed"], c["added"]), ([], [], [], []))
+
+    def test_what_is_added_above_leaves_the_results_below_as_they_were(self):
+        """Lean invents names for bound variables, and they shift when declarations are added above.
+        The comparison must not take that for a change."""
+        work = self.sb.work
+        r, d = self.review()                                          # main, clean: its listing is kept
+        self.assertEqual((d["mode"], d["kept"]), ("none", True))
+        sh(["git", "checkout", "-q", "-b", "above"], work)
+        self.swap("Preview/LeftGroup.lean", "variable {G : Type u} [Op G]\n",
+                  "variable {G : Type u} [Op G]\n\n/-- A first remark. -/\ntheorem first_remark (x : G) : x ⊗ x = x ⊗ x := rfl\n\n"
+                  "local notation \"𝟙\" => (1 : Nat)\n\ntheorem one_is_one : 𝟙 = 1 := rfl\n\nopen Nat in\ntheorem two : succ 1 = 2 := rfl\n\n"
+                  "private theorem kept_here (x : G) : x = x := rfl\n")
+        sh(["git", "add", "-A"], work)
+        sh(["git", "commit", "-q", "-m", "Things above the rest"], work)
+        r, d = self.review()
+        c = d["changes"]
+        self.assertEqual((d["mode"], c["exact"]), ("exact", True))
+        self.assertEqual([(x["kind"], x["name"], x["line"], x["private"]) for x in c["added"]],
+                         [("theorem", "Preview.first_remark", 27, False), ("notation", None, 29, False), ("theorem", "Preview.one_is_one", 31, False),
+                          ("theorem", "Preview.two", 34, False), ("theorem", "Preview.kept_here", 36, True)])
+        # a name that a file keeps to itself is listed too, under the name a person reads, and marked
+        kept = c["added"][4]
+        self.assertTrue(kept["sig"].startswith("Preview.kept_here.{u} {G : Type u}"), kept["sig"])
+        self.assertIn("**private theorem `Preview.kept_here`** (Preview/LeftGroup.lean, line 36)", d["text"])
+        self.assertEqual([len(c[k]) for k in ("changed", "rests", "removed", "quiet", "comments")], [0, 0, 0, 0, 0])
+        self.assertEqual(r["summary"], "Review made of the branch above against main: 12 results (5 new). No proof is missing.")
+
+    def test_what_lean_does_not_read_and_what_it_cannot_check(self):
+        work = self.sb.work
+        # a file that nobody imports; an axiom and what rests on it; a line that stops Lean
+        os.makedirs(os.path.join(work, "Other"))
+        self.sb.write("Other/Alone.lean", "theorem alone : 1 + 1 = 3 := sorry\n")
+        self.swap("Preview/LeftGroup.lean", "end Preview\n",
+                  "axiom every_element_is_e (e x : G) : x = e\n\ntheorem all_equal (e x y : G) : x = y :=\n"
+                  "  (every_element_is_e e x).trans (every_element_is_e e y).symm\n\n"
+                  "def one_pos : {n : Nat // n > 0} := ⟨1, by sorry⟩\n\ntheorem uses_one_pos : one_pos.val > 0 := one_pos.property\n\n"
+                  "end Preview\n\n#exit\n\ntheorem never_read : False := sorry\n")
+        text = self.sb.read("Preview/LeftGroup.lean")
+        r, d = self.review()
+        self.assertEqual((d["mode"], d["changes"]["exact"], d["total"]), ("text", False, 11))
+        states = {x["name"]: x["state"] for f in d["every"] for x in f["results"] if x["name"]}
+        # a `sorry` inside a definition is the definition's own, wherever Lean keeps it; what uses the definition rests on it
+        self.assertEqual((states["Preview.one_pos"], states["Preview.uses_one_pos"]), ("Open: not finished", "Rests on Preview.one_pos"))
+        self.assertEqual([(x["name"], x["state"]) for x in d["waiting"]], [("Preview.one_pos", "Open: not finished"), ("Preview.uses_one_pos", "Rests on Preview.one_pos")])
+        self.assertEqual(states["Preview.every_element_is_e"], "Assumed without proof (axiom)")
+        self.assertEqual(states["Preview.all_equal"], "Rests on the assumption Preview.every_element_is_e")
+        self.assertNotIn("never_read", " ".join(states))
+        self.assertNotIn("alone", states)
+        self.assertEqual(d["axioms"], {"text": "Some results rest on more than Lean's three standard axioms.", "declared": ["Preview.every_element_is_e"],
+                                       "beyond": [{"name": "Preview.all_equal", "axioms": ["Preview.every_element_is_e"]}], "standard": []})
+        flags = {f["text"].split(".")[0].split(":")[0]: f["items"] for f in d["flags"]}
+        self.assertEqual(flags["Lean files that no other file imports"], ["Other/Alone.lean"])
+        self.assertEqual(flags["#exit"], ["Preview/LeftGroup.lean, line %d" % (text[:text.index("#exit")].count("\n") + 1)])
+        # the new file is listed among the changed files, and its lines among the changed lines
+        self.assertIn(("Other/Alone.lean", "new", "lean"), [(f["path"], f["kind"], f["group"]) for f in d["changes"]["files"]])
+        self.assertEqual([p["plus"] for f in d["changes"]["lines"] if f["path"] == "Other/Alone.lean" for p in f["places"]],
+                         [["theorem alone : 1 + 1 = 3 := sorry"]])
+
+        # ---- Lean's check fails: no list of results, and the review says so and still shows the changed lines ----
+        self.sb.write("Preview/LeftGroup.lean", self.sb.read("Preview/LeftGroup.lean").replace("#exit\n", "this is no Lean\n", 1))
+        r, d = self.review()
+        self.assertTrue(r["summary"].startswith("Review made, without the list of results: Lean's check of the whole project failed"), r["summary"])
+        self.assertEqual((d["built"], d["listed"], d["total"], d["every"], d["axioms"], d["kept"]), (False, False, 0, [], None, False))
+        self.assertEqual(d["state"][0]["kind"], "bad")
+        self.assertIn("The results cannot be listed until the check passes.", d["state"][0]["text"])
+        self.assertTrue(any("this is no Lean" in l for f in d["changes"]["lines"] for p in f["places"] for l in p["plus"]))
+        self.assertNotIn("## Every result", d["text"])
+        self.assertEqual(len(r["state"]["activity"][-1]["commands"]), 1)                 # lake build alone: the listing was not tried
 
 
 @unittest.skipUnless(HAVE_LAKE, "Lean (the program lake) is not installed")

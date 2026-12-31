@@ -127,7 +127,7 @@ These texts come from GitHub and were written by whoever opened the pull request
 Asked: approve the two statements; the proofs come next.
 ```
 
-The panel shows that line in the box **Pull request**, beside the branch under **On GitHub**, on the pull request's page, and in the window before a merge. It is the author's word and nothing more: the panel neither checks it nor acts on it. Without such a line the panel shows the facts it has, as before.
+The panel shows that line, without Markdown's backticks, in the box **Pull request**, beside the branch under **On GitHub**, on the pull request's page, and in the window before a merge. It is the author's word and nothing more: the panel neither checks it nor acts on it. Without such a line the panel shows the facts it has, as before.
 
 **Merge into main.** The button is at the top right of the pull request's page. It can be clicked only when all of this holds, and otherwise the page says which condition fails:
 
@@ -141,7 +141,7 @@ A click opens a window that repeats what the panel knows: the title, the branch 
 - **Cancel** changes nothing, and neither does the Escape key. In this window the Return key presses **Cancel**, so that a merge cannot happen by a stray key.
 - **Merge into main** sends one request to GitHub, signed with your token. The request names the state that the page showed. If the branch has moved on GitHub since, GitHub refuses, and nothing is merged.
 - GitHub makes the merge under your account, as its own button "Merge pull request" does. The panel then lets Git ask GitHub what is there, the band says what was merged, and the box **GitHub's rebuild** follows GitHub's rebuild of `main`. Open `main` and click **Get latest** to bring the merged state to your Mac.
-- Rules that you set for `main` on GitHub's side, such as a required approval, are GitHub's to keep. If one is not met, GitHub refuses, and the band gives GitHub's words.
+- Rules that you set for `main` on GitHub's side, such as a required approval, are GitHub's to keep. Where GitHub reports that they hold a pull request back, **How things stand** says so. If you merge all the same, GitHub refuses, and the band gives GitHub's words.
 - The panel cannot take a merge back.
 
 While the page shows a pull request, the panel goes on reading GitHub's lists as always. When they show that the branch has moved on, or that the pull request is no longer open, the page says so at its top, and the button waits until you click **Read again**.

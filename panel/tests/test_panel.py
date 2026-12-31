@@ -24,6 +24,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 PANEL_DIR = os.path.dirname(HERE)
 PROJECT = os.path.dirname(PANEL_DIR)
+SAMPLE = os.path.join(PANEL_DIR, "tests", "sample")     # the tests' own small project
 sys.dont_write_bytecode = True
 sys.path.insert(0, PANEL_DIR)
 import panel  # noqa: E402
@@ -55,13 +56,16 @@ class Sandbox:
         seed = os.path.join(self.tmp, "seed")
         os.mkdir(seed)
         if with_project:
-            for name in ("Preview.lean", "lakefile.toml", "lake-manifest.json", "lean-toolchain", ".gitignore"):
-                shutil.copy(os.path.join(PROJECT, name), os.path.join(seed, name))
-            shutil.copytree(os.path.join(PROJECT, "Preview"), os.path.join(seed, "Preview"))
-            # (without a log of today: the tests of Today's log make that file themselves)
-            today = time.strftime("%Y-%m-%d")
-            shutil.copytree(os.path.join(PROJECT, "log"), os.path.join(seed, "log"),
-                            ignore=lambda folder, names: [n for n in names if n.startswith(today)])
+            # The tests bring their own small project (tests/sample): the worked example as it stood on
+            # 30 December 2026, with four log files.  So a change to the project's own Lean files cannot
+            # change what the tests expect.  Only the version of Lean is the project's, so that the
+            # tests run with the Lean that the project uses (the sample's own, where there is no project).
+            for name in ("Preview.lean", "lakefile.toml", "lake-manifest.json", ".gitignore"):
+                shutil.copy(os.path.join(SAMPLE, name), os.path.join(seed, name))
+            toolchain = os.path.join(PROJECT, "lean-toolchain")
+            shutil.copy(toolchain if os.path.isfile(toolchain) else os.path.join(SAMPLE, "lean-toolchain"), os.path.join(seed, "lean-toolchain"))
+            shutil.copytree(os.path.join(SAMPLE, "Preview"), os.path.join(seed, "Preview"))
+            shutil.copytree(os.path.join(SAMPLE, "log"), os.path.join(seed, "log"))
         else:
             with open(os.path.join(seed, "notes.md"), "w") as f:
                 f.write("first line\n")

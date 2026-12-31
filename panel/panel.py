@@ -31,7 +31,7 @@ import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.9.4 (30 December 2026)"
+VERSION = "0.10 (31 December 2026)"
 PROGRAM = os.path.abspath(__file__)
 HERE = os.path.dirname(PROGRAM)
 PAGE_DIR = os.path.join(HERE, "page")
@@ -402,7 +402,7 @@ class Git:
     def branches(self):
         r = self.git("for-each-ref", "--format=%(refname)%00%(objectname:short)%00%(committerdate:relative)%00%(subject)%00%(objectname)",
                      "refs/heads", "refs/remotes/origin", background=True)
-        local, remote, remote_sha = [], [], {}
+        local, remote, remote_sha, local_sha = [], [], {}, {}
         for line in r["out"].splitlines():
             f = line.split("\0")
             if len(f) < 5:
@@ -412,6 +412,7 @@ class Git:
             if ref.startswith("refs/heads/"):
                 item["name"] = ref[len("refs/heads/"):]
                 local.append(item)
+                local_sha[item["name"]] = f[4]
             elif ref.startswith("refs/remotes/origin/"):
                 name = ref[len("refs/remotes/origin/"):]
                 if name != "HEAD":
@@ -420,7 +421,7 @@ class Git:
                     remote_sha[name] = f[4]
         names = {b["name"] for b in local}
         return {"local": local, "remote_only": [b for b in remote if b["name"] not in names],
-                "remote": [b["name"] for b in remote], "remote_sha": remote_sha}
+                "remote": [b["name"] for b in remote], "remote_sha": remote_sha, "local_sha": local_sha}
 
     def elsewhere(self, path):
         """The branches that hold a file of this name while the open branch does not have their
@@ -448,6 +449,17 @@ class Git:
                 seen.add(name)
                 out.append({"name": name, "here": bool(remote and cur and name == cur)})
         return out
+
+    def missing(self, shas):
+        """Those of the named changes that this Mac does not hold."""
+        shas = [x for x in shas if isinstance(x, str) and re.fullmatch(r"[0-9a-f]{7,64}", x)]
+        if not shas:
+            return set()
+        r = self.git("cat-file", "--batch-check=%(objecttype)", stdin="".join(x + "^{commit}\n" for x in shas).encode("ascii"), background=True)
+        kinds = r["out"].splitlines() if r["code"] == 0 else []
+        if len(kinds) != len(shas):
+            return set()
+        return {x for x, k in zip(shas, kinds) if k.strip() != "commit"}
 
     def commit_time(self, sha):
         """When a change was recorded (for one merged on GitHub's page: when it was merged).  None if unknown."""
@@ -1568,8 +1580,11 @@ class Lean:
 
 
 # --------------------------------------------------------------------------
-# GitHub: read-only, public information, fetched with curl
+# GitHub: its public information, read with curl; and one request that changes something
 # --------------------------------------------------------------------------
+#
+# Everything here reads, with one exception: the merge of a pull request, which the panel asks of
+# GitHub only when the person clicks Merge and confirms (see App.merge_pull).
 
 # GitHub answers only so many requests for its public information: 60 an hour from one internet
 # address when nobody is signed in, and everyone at that address shares them.  An answer of "nothing
@@ -1596,6 +1611,10 @@ GH_WATCH_FOR = 900           # GitHub's rebuild of a change is followed for a qu
 GH_WATCH_BLIND = (10, 25, 45, 75, 120, 180, 240)
 GH_WATCH_LATE = (12, 25, 45, 75, 120)
 GH_WATCH_STEP = 120          # and never more seldom than this, so that its end shows at most two minutes late
+PR_TEXT_MAX = 60000          # of a pull request's description, and of each comment, this many characters are kept
+PR_COMMENTS_MAX = 100        # and this many comments and reviews
+PR_MERGEABLE_PAUSE = 1.5     # seconds before GitHub is asked a second time whether a branch can be merged
+GH_PULL_FRESH = 20           # showing a pull request reads the rebuilds anew when they were read longer ago than this (signed in)
 
 
 def watch_times(expected=None, ample=False):
@@ -1850,8 +1869,7 @@ class GitHub:
         self.misses = 0
         self.asks += 1
         self.asked.append(now)
-        self.readings.append((now, "pull requests" if "/pulls" in path else "rebuilds" if "/actions/runs" in path else "?",
-                              code, bool(token)))
+        self.readings.append((now, self._what(path), code, bool(token)))
         if token and code in ("401", "403") and not self._is_limit(code, headers, raw):
             # GitHub does not accept the sign-in that Git keeps.  Read without it, and do not offer this
             # token again: repeated refusals could make GitHub shut out the person for a while.
@@ -1885,6 +1903,60 @@ class GitHub:
     def _link(url):
         return url if isinstance(url, str) and url.startswith("https://github.com/") else None
 
+    @staticmethod
+    def _what(path):
+        """What a request to GitHub was about, in the words of the report."""
+        bare = path.split("?")[0]
+        if "/actions/runs" in bare:
+            return "rebuilds"
+        if re.search(r"/issues/\d+/comments$", bare):
+            return "comments"
+        if re.search(r"/pulls/\d+/reviews$", bare):
+            return "reviews"
+        if re.search(r"/pulls/\d+/merge$", bare):
+            return "merge"
+        if re.search(r"/pulls/\d+$", bare):
+            return "one pull request"
+        return "pull requests" if "/pulls" in bare else "?"
+
+    # ---- what a pull request says ------------------------------------------
+    #
+    # A pull request can say what it asks of its readers: the first line of its description then
+    # begins "Asked:", as in "Asked: approve the statements." or "Asked: read and merge.".  The panel
+    # shows that line beside the branch.  It is the author's word and nothing more: the panel
+    # neither checks it nor acts on it.
+
+    ASKED = re.compile(r"^\s*(?:[*_]{1,2}\s*)?Asked(?:\s+of\s+you)?\s*(?:[*_]{1,2}\s*)?:\s*(?:[*_]{1,2}\s*)?(.+?)\s*$", re.I)
+
+    @classmethod
+    def asked_of(cls, body):
+        """What a description asks of its readers: the rest of its first line when that line begins
+        "Asked:".  None when it does not."""
+        for line in (body if isinstance(body, str) else "").replace("\r\n", "\n").split("\n"):
+            if not line.strip():
+                continue
+            m = cls.ASKED.match(line)
+            if not m:
+                return None
+            # (shown as plain text in a box, a list and a window: without the backticks that Markdown puts around a name)
+            text = re.sub(r"\s*[*_]{1,2}\s*$", "", m.group(1)).replace("`", "").strip()
+            return (text[:300] or None)
+        return None
+
+    def _pr_record(self, p):
+        """One open pull request, as the panel keeps it between its readings of GitHub."""
+        head, base = p.get("head") or {}, p.get("base") or {}
+        body = p.get("body") if isinstance(p.get("body"), str) else ""
+        there = [((x.get("repo") or {}).get("full_name") or "").lower() for x in (head, base)]
+        return {"number": p.get("number"), "title": p.get("title"), "url": self._link(p.get("html_url")),
+                "head": head.get("ref"), "base": base.get("ref"),
+                "author": (p.get("user") or {}).get("login"), "draft": bool(p.get("draft")),
+                "sha": head.get("sha"),
+                # its branch lies in this repository, not in someone's copy of it
+                "same_repo": bool(there[0]) and there[0] == there[1],
+                "created": iso_epoch(p.get("created_at")), "updated": iso_epoch(p.get("updated_at")),
+                "body": body[:PR_TEXT_MAX], "asked": self.asked_of(body)}
+
     def refresh(self, runs_only=False, now=None):
         """Read GitHub's public information: the open pull requests and the newest rebuilds (two readings),
         or, with runs_only, the rebuilds alone (one reading).  What cannot be read stays as it was last seen."""
@@ -1912,10 +1984,7 @@ class GitHub:
                 token = self._token(now)                            # asked of Git for this look, and forgotten after it
                 prs = None
                 if not runs_only:
-                    prs = [{"number": p.get("number"), "title": p.get("title"), "url": self._link(p.get("html_url")),
-                            "head": (p.get("head") or {}).get("ref"), "base": (p.get("base") or {}).get("ref"),
-                            "author": (p.get("user") or {}).get("login"), "draft": bool(p.get("draft"))}
-                           for p in self._get("/repos/%s/pulls?state=open&per_page=30" % full, at(), token) or []]
+                    prs = [self._pr_record(p) for p in self._get("/repos/%s/pulls?state=open&per_page=30" % full, at(), token) or []]
                 runs = [{"branch": w.get("head_branch"), "sha": w.get("head_sha"),
                          "status": w.get("status"), "conclusion": w.get("conclusion"),
                          "url": self._link(w.get("html_url")), "created": w.get("created_at"),
@@ -1931,6 +2000,122 @@ class GitHub:
             token = None
             self.data = d
             return d
+
+    REVIEW_WORDS = {"approved": "approved", "changes_requested": "asked for changes", "commented": "commented", "dismissed": "review set aside"}
+
+    def pull(self, number, comments=True, now=None):
+        """One open pull request, for the page that shows it: its description, whether GitHub can
+        merge it (one reading), and, with `comments`, what was written under it (two readings more).
+        None when no such pull request was open at the last look.  What could not be read is said in "note"."""
+        rp = self.repo()
+        with self.lock:
+            now = time.time() if now is None else now
+            kept = next((dict(p) for p in self.data.get("prs") or [] if p.get("number") == number), None)
+            if not rp or kept is None:
+                return None
+            full = "%s/%s" % rp
+            out = dict(kept, comments=[], comments_read=False, note=None, mergeable=None, held=False, closed=None, read=now)
+            if now < self.wait_until:
+                out["note"] = self.wait_text()
+                return out
+            real = time.time()
+            at = lambda: now + (time.time() - real)
+            token = self._token(now)
+            try:
+                one = self._get("/repos/%s/pulls/%d" % (full, number), at(), token)
+                if (isinstance(one, dict) and one.get("state") == "open" and one.get("mergeable") is None
+                        and self.signed and not self.sparing(at())):
+                    # GitHub works out whether the branch can be merged only when it is asked, and
+                    # answers "not known yet" meanwhile.  One more question, a moment later.
+                    time.sleep(PR_MERGEABLE_PAUSE)
+                    one = self._get("/repos/%s/pulls/%d" % (full, number), at(), token)
+                if isinstance(one, dict):
+                    if one.get("state") and one.get("state") != "open":
+                        out["closed"] = "merged" if one.get("merged") else "closed"
+                    m = one.get("mergeable")
+                    out["mergeable"] = m if isinstance(m, bool) else None
+                    # GitHub's own word for a pull request that its rules for the branch hold back
+                    out["held"] = one.get("mergeable_state") == "blocked"
+                    # (the list may be a little older than this reading)
+                    body = one.get("body") if isinstance(one.get("body"), str) else ""
+                    out["body"], out["asked"] = body[:PR_TEXT_MAX], self.asked_of(body)
+                    out["sha"] = (one.get("head") or {}).get("sha") or out.get("sha")
+                    out["title"] = one.get("title") or out.get("title")
+                    out["draft"] = bool(one.get("draft"))
+                if comments and self.sparing(at()):
+                    out["note"] = "The comments were not read: only a few of this hour's readings of GitHub are left."
+                elif comments:
+                    said = []
+                    for c in self._get("/repos/%s/issues/%d/comments?per_page=%d" % (full, number, PR_COMMENTS_MAX), at(), token) or []:
+                        said.append({"kind": "comment", "author": (c.get("user") or {}).get("login"),
+                                     "time": iso_epoch(c.get("created_at")), "body": (c.get("body") or "")[:PR_TEXT_MAX]})
+                    for c in self._get("/repos/%s/pulls/%d/reviews?per_page=%d" % (full, number, PR_COMMENTS_MAX), at(), token) or []:
+                        state = (c.get("state") or "").lower()
+                        if state in self.REVIEW_WORDS:
+                            said.append({"kind": "review", "author": (c.get("user") or {}).get("login"),
+                                         "time": iso_epoch(c.get("submitted_at")), "state": self.REVIEW_WORDS[state],
+                                         "body": (c.get("body") or "")[:PR_TEXT_MAX]})
+                    said.sort(key=lambda c: c["time"] or 0)
+                    out["comments"], out["comments_read"] = said[-PR_COMMENTS_MAX:], True
+            except (RuntimeError, ValueError) as e:
+                out["note"] = str(e)
+            token = None
+            return out
+
+    def put_merge(self, number, sha, token, rec):
+        """Ask GitHub to merge the open pull request `number`, whose branch stands at the change `sha`.
+        GitHub refuses when the branch has moved on from that change.  The request is signed with the
+        person's token, which reaches curl on its standard input and is kept nowhere.
+
+        Returns (GitHub's code, or None when it was not reached; its answer; curl's complaint)."""
+        rp = self.repo()
+        if not rp or not token or not self.may_sign():
+            return None, {}, "the panel signs requests to api.github.com alone"
+        url = "%s/repos/%s/%s/pulls/%d/merge" % (self.api, rp[0], rp[1], number)
+        code, headers, raw = None, {}, b""
+        with tempfile.TemporaryDirectory(prefix="lean-panel-") as tmp:
+            hdr, body = os.path.join(tmp, "h"), os.path.join(tmp, "b")
+            argv = ["curl", "-sS", "-m", "40", "-X", "PUT", "-D", hdr, "-o", body, "-w", "%{http_code}",
+                    "-H", "Accept: application/vnd.github+json", "-H", "X-GitHub-Api-Version: 2022-11-28",
+                    "-H", "User-Agent: lean-project-panel", "-H", "Content-Type: application/json",
+                    "-d", json.dumps({"sha": sha, "merge_method": "merge"}), "-K", "-"]
+            r = run(argv + [url], self.app.root, env=child_env(), timeout=50,
+                    stdin=('header = "Authorization: Bearer %s"\n' % token).encode("ascii"),
+                    shown="curl -X PUT %s   (asks GitHub to merge; signed with the token that Git keeps)" % url)
+            r["err"] = r["err"].replace(token, "(the token)")
+            if r["code"] == 0:
+                code = r["out"].strip()[-3:]
+                try:
+                    with open(hdr, "r", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            if ":" in line:
+                                k, v = line.split(":", 1)
+                                headers[k.strip().lower()] = v.strip()
+                    with open(body, "rb") as f:
+                        raw = f.read()
+                except OSError:
+                    raw = b""
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        now = time.time()
+        if code:
+            self.asks += 1
+            self.asked.append(now)
+            self.readings.append((now, "merge", code, True))
+            self._note_rate(headers, now)
+        if code == "401":
+            # GitHub does not accept the sign-in that Git keeps: it is not offered again (see _get).
+            self.refused = self._digest(token)
+            self.unsigned_why, self.sign_trouble = ("GitHub refused the sign-in that Git keeps for it (the token may have expired). "
+                                                    "The panel reads without it until Git keeps another token."), True
+        said = " ".join(str(data.get("message") or "").split())[:300]
+        r["out"] = ("GitHub answered with code %s%s" % (code, ": " + said if said else "")) if code else ""
+        rec.append(r)
+        return code, data, (None if code else (r["err"].strip().splitlines() or ["curl failed"])[-1][:200])
 
     @staticmethod
     def expected_seconds(runs, branch):
@@ -2010,6 +2195,8 @@ class GitHub:
         d["sign_note"] = self.unsigned_why if (self.sign_trouble and not self.signed) else None
         d["idle"] = GH_IDLE_AMPLE if self.ample(now) else GH_IDLE
         branch = st.get("branch")
+        # (the descriptions stay here: the page asks for one when it shows that pull request)
+        d["prs"] = [{k: v for k, v in p.items() if k != "body"} for p in d["prs"]]
         d["pr"] = next((p for p in d["prs"] if p["head"] == branch), None)
         d["compare_url"] = None
         if d.get("url") and branch and not st.get("on_default"):
@@ -2373,6 +2560,172 @@ def statement_end(lines, line0, col0, last0):
     return None
 
 
+# ---- the paper's numbering, and worked examples ------------------------------
+#
+# Two conventions help a reader check that the Lean text says what the paper says.
+#
+# A result's comment can name its place in the paper, on a line of its own:
+#       /-- Every left identity is a right identity.
+#       Paper: Lemma 2.3 -/
+# The review shows that place beside the result and lists the results by the paper's numbering.
+#
+# A worked example is a Lean `example` that computes a definition on a small case, so that the
+# definition is pinned to a value the paper gives.  Lean checks an `example` and then forgets it,
+# so the panel cannot ask Lean for them: it finds them in the text of the files, and it ties one
+# to a definition when the example's statement names the definition.  That is a reading by name.
+
+PAPER_LINE = re.compile(r"(?m)(?:^|(?<=[\s>*_(.;,-]))Paper[ \t]*(?:[*_]{1,2})?[ \t]*:[ \t]*(?:[*_]{1,2})?[ \t]*(\S.*?)[ \t]*$")
+PAPER_KIND = re.compile(r"(?i)\b(theorem|thm|lemma|lem|proposition|prop|corollary|cor|definition|defn|def|remark|example|equation|eq|"
+                        r"claim|conjecture|section|sec)\b\.?\s*\(?\s*(\d+(?:\.\d+)*)")
+
+
+def paper_of(doc):
+    """The place in the paper that a result's comment names: what follows "Paper:" (with a capital
+    P, at the start of a line or after a space) up to the end of that line.  None when there is none."""
+    m = PAPER_LINE.search(doc or "")
+    if not m:
+        return None
+    text = " ".join(m.group(1).split())
+    while text.endswith(")") and text.count(")") > text.count("("):
+        text = text[:-1].rstrip()                   # "(Paper: Lemma 2.3)"
+    return text[:120] or None
+
+
+def paper_key(text):
+    """For putting such places in the paper's own order: by what stands before the kind (a paper's
+    name, if several are cited), then by the number, read as numbers."""
+    text = text or ""
+    m = PAPER_KIND.search(text)
+    if m:
+        return (text[:m.start()].strip().lower(), tuple(int(x) for x in m.group(2).split(".")), m.group(1).lower(), text.lower())
+    return (re.sub(r"\d.*", "", text).strip().lower(), tuple(int(x) for x in re.findall(r"\d+", text)[:6]), "", text.lower())
+
+
+def blank_comments(lines, strings=True):
+    """The lines of a Lean file with each comment, and (with `strings`) the inside of each string,
+    replaced by spaces: a search then finds only what Lean reads.  Every place stays where it was."""
+    out, depth = [], 0
+    for s in lines:
+        row, j = [], 0
+        while j < len(s):
+            two = s[j:j + 2]
+            if depth:
+                if two in ("/-", "-/"):
+                    depth += 1 if two == "/-" else -1
+                    row.append("  ")
+                    j += 2
+                else:
+                    row.append(" ")
+                    j += 1
+                continue
+            if two == "--":
+                row.append(" " * (len(s) - j))
+                break
+            if two == "/-":
+                depth += 1
+                row.append("  ")
+                j += 2
+                continue
+            c = s[j]
+            if c == '"':
+                row.append('"')
+                j += 1
+                while j < len(s) and s[j] != '"':
+                    step = min(2 if s[j] == "\\" else 1, len(s) - j)
+                    row.append(" " * step if strings else s[j:j + step])
+                    j += step
+                if j < len(s):
+                    row.append('"')
+                    j += 1
+                continue
+            row.append(c)
+            j += 1
+        out.append("".join(row))
+    return out
+
+
+_LEAN_WORD = r"[^\W\d][\w'!?]*"
+LEAN_NAME = re.compile(r"%s(?:\.%s)*" % (_LEAN_WORD, _LEAN_WORD))
+EXAMPLE_AT = re.compile(r"^([ \t]*)(?:@\[[^\]\n]*\][ \t]*)*(?:(?:private|protected|noncomputable|unsafe|partial|nonrec)[ \t]+)*example(?![\w'.!?])")
+VARIABLE_AT = re.compile(r"^[ \t]*variable(?![\w'.!?])")
+BINDER_GROUP = re.compile(r"[({⦃\[]\s*((?:%s\s+)*%s)\s*:(?!=)" % (_LEAN_WORD, _LEAN_WORD))
+BINDER_WORD = re.compile(r"(?:∀|∃!|∃|\bfun\b|λ|∑|∏|⨆|⨅|⋃|⋂)\s*((?:%s\s*)+?)\s*(?:,|:|=>|↦|∈)" % _LEAN_WORD)
+COMMAND_GOES_ON = (":=", "|", "where", "termination_by", "decreasing_by", ")", "]", "}", "⟩", "⦄", ":", "<;>", "·")
+COMMAND_BEGINS = re.compile(r"(?:@\[[^\]\n]*\]\s*)*(?:(?:private|protected|public|noncomputable|unsafe|partial|nonrec|scoped|local)\s+)*"
+                            r"(?:(?:theorem|lemma|def|abbrev|instance|structure|class|inductive|axiom|opaque|example|namespace|section|end|"
+                            r"variable|universe|import|set_option|attribute|notation|notation3|infixl|infixr|infix|prefix|postfix|macro|"
+                            r"macro_rules|syntax|mutual|deriving)(?![\w'.!?])|#[A-Za-z_])")
+EXAMPLE_KINDS = ("definition", "class", "structure", "inductive", "opaque", "instance", "field", "constructor")
+EXAMPLE_WANTED = ("definition", "class", "structure", "inductive")       # kinds that a worked example should pin down
+EXAMPLES_SHOWN = 12             # on one result's card
+
+
+def command_end(clean, i):
+    """The last line of the command that begins at line i (lines count from 0, comments blanked):
+    it runs on while the lines are indented deeper than its first, or begin with a word that
+    continues it, and ends before a line that begins another command."""
+    indent = len(clean[i]) - len(clean[i].lstrip())
+    last = i
+    for j in range(i + 1, len(clean)):
+        t = clean[j].strip()
+        if not t:
+            continue
+        if COMMAND_BEGINS.match(t):
+            break
+        if len(clean[j]) - len(clean[j].lstrip()) <= indent and not t.startswith(COMMAND_GOES_ON) and not re.match(r"by(?![\w'.!?])", t):
+            break
+        last = j
+    return last
+
+
+def bound_names(text):
+    """The names that a piece of Lean text binds itself: (a b : T), {x : T}, ∀ x y, fun x =>, ..."""
+    names = set()
+    for rx in (BINDER_GROUP, BINDER_WORD):
+        for m in rx.finditer(text):
+            names.update(m.group(1).split())
+    return names
+
+
+def worked_examples(lines):
+    """The `example`s of a Lean file, in its order: a list of {"line" (counted from 1),
+    "statement", "sorry", "tokens" (the names its statement uses), "bound" (the names that are
+    variables there, not things of the project)}."""
+    clean = blank_comments(lines)
+    shown = blank_comments(lines, strings=False)        # for showing a statement: its strings as they are written
+    variables, out, i = set(), [], 0
+    while i < len(clean):
+        row = clean[i]
+        if VARIABLE_AT.match(row):
+            end = command_end(clean, i)
+            variables |= bound_names(" ".join(clean[i:end + 1]))
+            i = end + 1
+            continue
+        m = EXAMPLE_AT.match(row)
+        if not m:
+            i += 1
+            continue
+        end = command_end(clean, i)
+        se = statement_end(clean, i, m.end(), end)
+
+        def cut(rows):
+            if se is None:
+                parts = [rows[i][m.end():]] + rows[i + 1:end + 1]
+            elif se[0] == i:
+                parts = [rows[i][m.end():se[1]]]
+            else:
+                parts = [rows[i][m.end():]] + rows[i + 1:se[0]] + [rows[se[0]][:se[1]]]
+            return " ".join(" ".join(parts).split())
+        statement, written = cut(clean), cut(shown)
+        block = "\n".join(clean[i:end + 1])
+        out.append({"line": i + 1, "statement": ("example " + written).strip()[:400] + ("…" if len(written) > 392 else ""),
+                    "sorry": bool(re.search(r"(?<![\w'.])(?:sorry|admit)(?![\w'.])", block)),
+                    "tokens": sorted(set(LEAN_NAME.findall(statement))),
+                    "bound": bound_names(statement) | variables})
+        i = end + 1
+    return out
+
+
 def flow_signature(sig):
     """A statement as Lean prints it, set with one hypothesis to a line and the conclusion last.
     Only the breaks between words change.  A list of lines."""
@@ -2628,7 +2981,107 @@ class Review:
                 ids = {owner.get(n) for n in deep}
                 r["rests_on"] = sorted(by_id[i]["name"] or by_id[i]["short"] for i in ids
                                        if i and i != r["id"] and by_id[i]["status"] == "open")
+        # the place in the paper that each result's comment names, and the worked examples
+        for r in results:
+            r["paper"] = paper_of(r["doc"])
+            r["examples"] = []
+        listing["examples"] = Review.examples(listing, results, text_of)
         return results
+
+    @staticmethod
+    def by_paper(results):
+        """The results that name their place in the paper, in the paper's order."""
+        return [{"paper": r["paper"], "name": r["name"] or r["short"], "id": r["id"], "kind": r["kind"], "path": r["path"],
+                 "line": r["line"], "state": r.get("state") or ""}
+                for r in sorted((r for r in results if r.get("paper")), key=lambda r: paper_key(r["paper"]))]
+
+    @staticmethod
+    def example_flags(results, examples):
+        """What "Worth a look" says about the worked examples: those that prove nothing, and the
+        definitions that none of them mentions."""
+        flags = []
+        hollow = [e for e in examples if e["sorry"]]
+        if hollow:
+            flags.append({"kind": "warn", "text": "Worked examples that contain sorry. Lean accepts such an example without a proof, so it pins "
+                          "nothing down. They are not counted among the missing proofs.",
+                          "items": ["%s, line %d: %s" % (e["path"], e["line"], e["statement"][:160]) for e in hollow]})
+        bare = [r["name"] for r in results if r["kind"] in EXAMPLE_WANTED and r["name"] and not r.get("private") and not r.get("examples")]
+        if bare:
+            flags.append({"kind": "info", "text": "Definitions that no worked example mentions. A worked example is a Lean `example` that "
+                          "computes the definition on a small case: it pins the definition to a value you can check against the paper.",
+                          "items": bare})
+        return flags
+
+    @staticmethod
+    def examples(listing, results, text_of):
+        """The worked examples in the files that Lean read, each tied to the definitions that its
+        statement names.  Returns them all, in the order of the files: {"path", "line",
+        "statement", "sorry", "of" (the names of those definitions)}; and puts each on its results."""
+        by_last = collections.defaultdict(list)
+        for r in results:
+            if r["name"] and r["kind"] in EXAMPLE_KINDS:
+                by_last[r["name"].split(".")[-1]].append(r)
+        project_terms = {r["name"].split(".")[-1] for r in results if r["name"]}
+        # An example that is written with a notation of the project (x ⊗ y) names what the notation
+        # stands for (Op.op), though that name is not in its text.
+        notations = []
+        for r in results:
+            if r["kind"] != "notation":
+                continue
+            head, arrow, body = (r.get("sig") or "").partition("=>")
+            atoms = [a.strip() for a in re.findall(r'"([^"\n]*)"', head) if a.strip()]
+            names = LEAN_NAME.findall(blank_comments([body])[0]) if arrow else []
+            if atoms and names:
+                notations.append((atoms, names))
+
+        def written_with(atoms, text):
+            for a in atoms:
+                found = re.search(r"(?<![\w'.])%s(?![\w'])" % re.escape(a), text) if re.match(r"[\w']", a) else a in text
+                if not found:
+                    return False
+            return True
+
+        def common(r, sub):
+            a, n = r["name"].split("."), 0
+            while n < min(len(a), len(sub)) and a[-1 - n] == sub[-1 - n]:
+                n += 1
+            return n
+
+        found = []
+        files = listing["files"]
+        for path in sorted({files[m] for m in listing.get("read") or [] if m in files}, key=str.lower):
+            for ex in worked_examples(text_of(path)):
+                hit = {}
+                through = {n for atoms, names in notations if written_with(atoms, ex["statement"]) for n in names}
+                for tok in sorted(set(ex["tokens"]) | through):
+                    comps = tok.split(".")
+                    for k in range(1, len(comps) + 1):
+                        sub = comps[:k]
+                        cands = by_last.get(sub[-1])
+                        if not cands:
+                            continue
+                        if k == 1:
+                            if sub[0] in ex["bound"] and tok not in through:
+                                continue            # a variable of the example, not a thing of the project
+                            ok = list(cands)
+                        else:
+                            # x.name: either a fuller name of the thing (Graph.degree), or the thing
+                            # applied to x in Lean's dot notation (g.degree).  A foreign namespace
+                            # before the dot (Nat.succ) is neither.
+                            q = sub[-2]
+                            dotted = q in ex["bound"] or q in project_terms or not q[:1].isupper()
+                            ok = [r for r in cands if common(r, sub) >= 2 or dotted]
+                        if ok:
+                            best = max(common(r, sub) for r in ok)
+                            for r in ok:
+                                if common(r, sub) == best:
+                                    hit[r["id"]] = r
+                item = {"path": path, "line": ex["line"], "statement": ex["statement"], "sorry": ex["sorry"],
+                        "of": sorted(r["name"] for r in hit.values())}
+                found.append(item)
+                for r in hit.values():
+                    r["examples"].append({k: item[k] for k in ("path", "line", "statement", "sorry")})
+        return found
 
     # ---- the listings the panel keeps ------------------------------------
 
@@ -2679,7 +3132,7 @@ class Review:
     # ---- what a branch changes ---------------------------------------------
 
     VIEW_KEYS = ("id", "name", "short", "kind", "kw", "path", "line", "start", "end", "sig", "doc", "status",
-                 "axioms", "extra", "rests_on", "safety", "private", "also")
+                 "axioms", "extra", "rests_on", "safety", "private", "also", "paper", "examples")
     # a changed result whose statement Lean prints exactly as before: where the difference lies
     CHANGED_HOW = {
         "body": "Lean prints its statement as before. What changed is its body: what it is defined to be.",
@@ -2974,9 +3427,14 @@ class Review:
         if trouble:
             say("bad", trouble)
         waiting = [r for r in results if r["status"] in ("open", "rests")]
+        examples = (new.get("examples") or []) if new else []
+        hollow = [e for e in examples if e["sorry"]]
         if new:
             say("ok" if not waiting else "warn", "No proof is missing." if not waiting else
                 "%d result%s not finished: a proof is missing, or it rests on one that is." % (len(waiting), " is" if len(waiting) == 1 else "s are"))
+            if hollow:
+                say("warn", "%d worked example%s sorry: Lean accepts %s without a proof. See \"Worth a look\"."
+                    % (len(hollow), " contains" if len(hollow) == 1 else "s contain", "it" if len(hollow) == 1 else "them"))
         short = lambda sha: (sha or "")[:7]
         if mode == "none":
             if st.get("on_default"):
@@ -3076,6 +3534,7 @@ class Review:
                       if any(a in ("Lean.ofReduceBool", "Lean.trustCompiler") or "native_decide" in a for a in (r.get("axioms") or []))]
             if native:
                 flags.append({"kind": "warn", "text": "Results that rest on running compiled code (native_decide) and not on Lean's kernel alone.", "items": native})
+            flags.extend(self.example_flags(results, examples))
         if changes:
             plus = changes.pop("plus", [])
             opts = ["%s, line %d: %s" % (p, n, " ".join(l.split())[:120]) for p, n, l in plus if re.match(r"^\s*set_option\b", l)]
@@ -3118,6 +3577,7 @@ class Review:
         counts = collections.OrderedDict()
         for r in results:
             counts[r["kind"]] = counts.get(r["kind"], 0) + 1
+        paper = self.by_paper(results)
 
         ident = git.identity()
         data = {"made": made, "panel": VERSION, "project": app.name, "by": ident.get("name") or "",
@@ -3127,6 +3587,7 @@ class Review:
                 "built": bool(built["ok"]), "listed": bool(new), "state": lines,
                 "changes": changes, "waiting": [r for r in results if r["status"] in ("open", "rests", "unknown")],
                 "axioms": axioms, "flags": flags, "every": every, "counts": counts, "total": len(results),
+                "paper": paper, "examples": len(examples),
                 "kept": bool(new and not st["files"])}
         data["text"] = self.text(data)
         if not new:
@@ -3184,6 +3645,15 @@ class Review:
             w("```")
             for a in r.get("also") or []:
                 w("Made with it: %s `%s`" % (a["kind"], " ".join(a["sig"].split())))
+            ex = r.get("examples") or []
+            if ex:
+                w("")
+                w("Worked examples that mention it (%d):" % len(ex))
+                w("")
+                for e in ex[:EXAMPLES_SHOWN]:
+                    w("- `%s` (%s, line %d)%s" % (e["statement"], e["path"], e["line"], " — contains sorry" if e["sorry"] else ""))
+                if len(ex) > EXAMPLES_SHOWN:
+                    w("- ... and %d more" % (len(ex) - EXAMPLES_SHOWN))
             w("")
 
         def diff(places):
@@ -3305,6 +3775,16 @@ class Review:
                 for i in f["items"]:
                     w("  - " + i)
             w("")
+        if d.get("paper"):
+            w("## By the paper's numbering")
+            w("")
+            w("Each of these results names its place in the paper, on a line \"Paper: ...\" of its comment.")
+            w("")
+            w("| In the paper | In Lean | Where | State |")
+            w("| --- | --- | --- | --- |")
+            for p in d["paper"]:
+                w("| %s | `%s` (%s) | %s, line %s | %s |" % (p["paper"].replace("|", "/"), p["name"], p["kind"], p["path"], p["line"], p["state"] or "-"))
+            w("")
         if d["listed"]:
             w("## Every result of the project (%d)" % d["total"])
             w("")
@@ -3321,6 +3801,8 @@ class Review:
 # --------------------------------------------------------------------------
 
 class App:
+    _UNREAD = object()
+
     def __init__(self, root):
         self.root = os.path.realpath(root)
         self.name = os.path.basename(self.root)
@@ -3357,6 +3839,11 @@ class App:
         self._files_cache = (0, None)
         self._waiting = (None, [])
         self.build_proc = None
+        self._fetch_soon = False                # GitHub's lists name a change that this Mac does not hold: ask Git soon
+        self._gh_unknown = set()                # ... such changes, each asked about once
+        self._seen = self._UNREAD               # what the person has looked at of the work that waits (see _arrivals)
+        self._seen_now = {}
+        self._seen_lock = threading.Lock()
 
     # ---- project facts -------------------------------------------------
 
@@ -3877,6 +4364,15 @@ class App:
                 self._gh_ask = None
             if not d.get("error"):
                 self._gh_sig = self._remote_sig()
+                # GitHub's lists name a change that this Mac does not hold: a branch was sent there, or
+                # moved on.  Git is asked for it now, not at its next five minutes.
+                named = [p.get("sha") for p in d["prs"]] + [w.get("sha") for w in (d.get("runs") or [])[:12]]
+                tips = {sha for _, sha in self._gh_sig}
+                ask = [x for x in dict.fromkeys(named) if x and x not in tips and x not in self._gh_unknown]
+                if ask:
+                    self._gh_unknown.update(ask)
+                    if self.git.missing(ask):
+                        self._fetch_soon = True
                 # A pull request that was not there at the look before has been opened meanwhile.
                 numbers = {p.get("number") for p in d["prs"]}
                 opened = {k: t for k, t in self._pr_opened.items() if now - t < 600}
@@ -3977,9 +4473,320 @@ class App:
             return self.act("Today's log", self.log_today)
         if name == "review":
             return self.act("Review", lambda rec: Review(self).run(rec))
+        if name == "merge":
+            return self.act("Merge pull request", lambda rec: self.merge_pull(rec, body.get("number"), body.get("sha")), look=True)
         if name == "mathlib":
             return self.start_mathlib()
         return {"ok": False, "summary": "Unknown action."}
+
+    # ---- one pull request, and its merge -----------------------------------
+    #
+    # The panel merges a pull request only when the person clicks Merge on its page and confirms.
+    # It merges only one that brings a branch of this repository into the main branch, in a state
+    # that GitHub has rebuilt and whose rebuild passed.  The request goes to GitHub with the
+    # person's own token and names that state, so that GitHub refuses if the branch has moved since.
+    # Apart from Send, nothing else of the panel changes anything on GitHub.
+
+    def _merge_check(self, number, st, d):
+        """May the panel ask GitHub to merge this pull request?  (yes or no, why not, the pull request)"""
+        pr = next((p for p in d.get("prs") or [] if p.get("number") == number), None)
+        default = st.get("default") or "main"
+        if pr is None:
+            return False, "Pull request #%s is not open on GitHub." % number, None
+        if pr.get("base") != default:
+            return False, "It asks to put its branch into %s. The panel merges only into %s." % (pr.get("base") or "another branch", default), pr
+        if pr.get("same_repo") is not True:
+            return False, ("Its branch lies in a copy of the repository under another account. The panel does not merge "
+                           "such a pull request. GitHub's page can."), pr
+        if pr.get("draft"):
+            return False, "It is marked as a draft on GitHub: not ready to be merged.", pr
+        sha = pr.get("sha")
+        found = GitHub._rebuilds(d.get("runs") or [], sha) if sha else None
+        short = (sha or "?")[:7]
+        if not found:
+            return False, ("GitHub has not rebuilt this state of the branch (change %s), or its rebuild is not on GitHub's list yet. "
+                           "The panel merges only what GitHub has rebuilt." % short), pr
+        if found[0] == "running":
+            return False, "GitHub's rebuild of this state (change %s) is still running. Merge when it has passed." % short, pr
+        if found[0] != "passed":
+            return False, "GitHub's rebuild of this state (change %s) did not pass. The panel merges only a state whose rebuild passed." % short, pr
+        if found[4] is None and any(w.get("event") == "pull_request" for w in d.get("runs") or []):
+            # This repository has GitHub rebuild a pull request as the project would be after the merge.
+            return False, ("GitHub's rebuild of this state as %s would be after the merge is not on GitHub's list yet. "
+                           "It usually appears within a minute of the pull request. Click Read again then." % default), pr
+        return True, "", pr
+
+    def pull_page(self, number, comments=True, fresh=False):
+        """One pull request as the page shows it: what it says, what was written under it, how things
+        stand with it, and whether the panel may merge it.  With `fresh` (the button Read again) the
+        list of pull requests and the rebuilds are read anew first; without it, only when that costs
+        nothing to speak of (a signed-in person's allowance) and they were read more than 20 seconds ago."""
+        try:
+            number = int(number)
+        except (TypeError, ValueError):
+            raise ValueError("No pull request was named.")
+        gh = self.github
+        now = time.time()
+        if gh.repo() and now >= gh.wait_until and (fresh or (gh.ample(now) and now - self._gh_full > GH_PULL_FRESH)):
+            self._gh_why = "Read again, on a pull request's page" if fresh else "a pull request was shown on the page"
+            self._gh_look("full", now)
+        st = self.git.status()
+        p = gh.pull(number, comments=comments)
+        if p is None:
+            return {"ok": False, "number": number,
+                    "summary": ("Pull request #%d is not among the open ones that the panel last saw on GitHub. "
+                                "It may have been merged or closed since. Click Get latest." % number)}
+        with gh.lock:
+            d = {"prs": [dict(x) for x in gh.data.get("prs") or []], "runs": list(gh.data.get("runs") or [])}
+        for x in d["prs"]:
+            if x.get("number") == number:              # judge by the state just read: the list may be a little older
+                x.update(sha=p.get("sha") or x.get("sha"), draft=bool(p.get("draft")))
+        can, why, _ = self._merge_check(number, st, d)
+        default = st.get("default") or "main"
+        head, sha = p.get("head") or "", p.get("sha") or ""
+        short = sha[:7] or "?"
+        facts = []
+
+        def say(kind, text):
+            facts.append({"kind": kind, "text": text})
+        if p.get("closed"):
+            say("info", "GitHub now shows this pull request as %s." % p["closed"])
+            can, why = False, "It is %s already." % p["closed"]
+        if p.get("draft"):
+            say("warn", "It is marked as a draft on GitHub: not ready to be merged.")
+        found = GitHub._rebuilds(d["runs"], sha) if sha else None
+        if found:
+            words = {"passed": "passed", "failed": "failed", "running": "is still running"}
+            word = words.get(found[0], "ended as: " + found[1].lower())
+            a = GitHub._run_state(found[3])[0] if found[3] is not None else None
+            m = GitHub._run_state(found[4])[0] if found[4] is not None else None
+            if m is None:
+                both = ""
+            elif a is None and m == found[0]:
+                both = ", as %s would be after the merge" % default
+            elif a == m == found[0]:
+                both = ", alone and as %s would be after the merge" % default
+            else:
+                word, both = "", "alone: %s; as %s would be after the merge: %s" % (
+                    {"running": "still running"}.get(a, a) or "not on GitHub's list", default, {"running": "still running"}.get(m, m))
+            say({"passed": "ok", "failed": "bad", "running": "info"}.get(found[0], "warn"),
+                ("GitHub's rebuild of this state (change %s) %s%s." % (short, word, both)) if word
+                else "GitHub's rebuilds of this state (change %s): %s." % (short, both))
+        else:
+            say("warn", "GitHub's list shows no rebuild of this state (change %s)." % short)
+        if p.get("mergeable") is False:
+            say("bad", "GitHub reports that the branch clashes with %s: both changed the same lines. Bring %s into the branch first." % (default, default))
+            if can:
+                can, why = False, "The branch clashes with %s. Bring %s into the branch first." % (default, default)
+        elif p.get("mergeable") is True and p.get("held"):
+            say("ok", "The branch does not clash with %s." % default)
+            say("warn", "GitHub reports that its rules for %s hold this pull request back: a required approval or check is missing. "
+                "GitHub's page says which. If you merge now, GitHub will probably refuse and say why." % default)
+        elif p.get("mergeable") is True:
+            say("ok", "The branch does not clash with %s: GitHub can merge it." % default)
+        elif not p.get("closed") and not p.get("note"):
+            say("info", "GitHub has not said yet whether the branch clashes with %s. Click Read again in a moment." % default)
+        there = self.git.rev("refs/remotes/origin/" + head) if head else None
+        local = self.git.rev("refs/heads/" + head) if head else None
+        on_it = bool(head) and st.get("branch") == head
+        if there != sha:
+            say("info", "This Mac has not been told of this state of the branch yet. Click Get latest.")
+        elif on_it and local == sha and not st["files"]:
+            say("ok", "This Mac holds this very state: it is the branch that is open.")
+        elif on_it:
+            say("warn", "The branch is open on this Mac, but not in this state: %s"
+                % ("files are changed and not recorded." if local == sha else "click Get latest."))
+        else:
+            say("info", "To read this state on this Mac: click the branch's name at the left, under On GitHub%s."
+                % ("" if local in (None, sha) else ", then Get latest"))
+        rv = Review(self)
+        kept = rv.kept(rv.tree_of(sha)) if (sha and there == sha) else None
+        if kept:
+            when = kept.get("made")
+            open_ = [r for r in kept.get("results") or [] if r.get("status") in ("open", "rests")]
+            say("ok" if not open_ else "warn", "A review of exactly this state of the files was made on this Mac%s. It found %s."
+                % (time.strftime(" (%d %B, %H:%M)", time.localtime(when)).replace(" (0", " (") if when else "",
+                   "no missing proof" if not open_ else "%d result%s not finished: a proof is missing, or it rests on one that is"
+                   % (len(open_), "" if len(open_) == 1 else "s")))
+        else:
+            say("warn", "No review of this state has been made on this Mac. To make one: open the branch, then click Review.")
+        if can and not gh.signed:
+            can, why = False, "Merging needs the GitHub token that Git keeps for Send. " + (gh.unsigned_why or "The panel could not use it just now.")
+        out = {k: p.get(k) for k in ("number", "title", "url", "author", "head", "base", "draft", "asked", "body", "created", "updated",
+                                      "comments", "comments_read", "note", "closed", "read")}
+        out.update(ok=True, sha=sha, short=short, default=default, facts=facts, can_merge=bool(can), why_not=why or None,
+                   on_it=on_it, signed=bool(gh.signed))
+        self.mark_seen(head)
+        return out
+
+    def merge_pull(self, rec, number, sha):
+        """Ask GitHub to merge a pull request: only on the person's click, and only what _merge_check allows."""
+        gh = self.github
+        try:
+            number = int(number)
+        except (TypeError, ValueError):
+            return {"ok": False, "summary": "Not merged: no pull request was named."}
+        if not gh.repo():
+            return {"ok": False, "summary": "Not merged: the project's address is not on github.com."}
+        # What is merged is what GitHub holds at this moment: look afresh first.
+        self._gh_why = "before a merge"
+        d = self._gh_look("full", time.time())
+        if d.get("error"):
+            return {"ok": False, "summary": "Not merged: the panel could not read GitHub just now. " + d["error"]}
+        st = self.git.status()
+        ok, why, pr = self._merge_check(number, st, d)
+        if not ok:
+            return {"ok": False, "summary": "Not merged. " + why}
+        if not isinstance(sha, str) or pr.get("sha") != sha:
+            return {"ok": False, "summary": ("Not merged: the branch has changed on GitHub since this page read it. "
+                                             "Click Read again, look at what is new, and merge then.")}
+        default = st.get("default") or "main"
+        token = gh._token(time.time())
+        if not token:
+            return {"ok": False, "summary": "Not merged: merging needs the GitHub token that Git keeps for Send. %s"
+                    % (gh.unsigned_why or "GitHub refused it a moment ago.")}
+        code, data, trouble = gh.put_merge(number, sha, token, rec)
+        token = None
+        said = str(data.get("message") or "").strip()
+        what = "pull request #%d (branch %s)" % (number, pr.get("head"))
+        if code == "200" and data.get("merged"):
+            self.git.fetch(rec)
+            try:                                    # GitHub now rebuilds the main branch as it stands after the merge
+                if isinstance(data.get("sha"), str):
+                    self.follow_rebuild(sha=data["sha"], branch=default, since=time.time(), soon=True)
+            except Exception:
+                self.errors.append(traceback.format_exc())
+            note = ""
+            if st.get("branch") == pr.get("head"):
+                note = (" This Mac is still on the branch %s. To go on from the merged state: open %s with the Branch button and click Get latest."
+                        % (pr.get("head"), default))
+            elif st.get("on_default"):
+                note = " Click Get latest to bring the merged state to this Mac."
+            return {"ok": True, "merged": number, "stays": True,
+                    "summary": "Merged %s into %s. GitHub now rebuilds %s.%s" % (what, default, default, note)}
+        if code is None:
+            return {"ok": False, "summary": "Not merged: GitHub could not be reached (%s). Nothing was changed." % trouble}
+        if code == "409":
+            why = "the branch changed on GitHub while the merge was asked for. Click Read again, look at what is new, and merge then."
+        elif code == "405":
+            why = ("GitHub cannot merge it as it stands%s. If the branch clashes with %s, bring %s into the branch first."
+                   % ((" (it says: %s)" % said) if said else "", default, default))
+        elif code == "401":
+            why = "GitHub refused the sign-in that Git keeps (the token may have expired)."
+        elif code in ("403", "404"):
+            why = ("GitHub does not let this sign-in merge here%s. The token needs the scope repo, and the account the right "
+                   "to write to the repository." % ((" (it says: %s)" % said) if said else ""))
+        else:
+            why = "GitHub answered with code %s%s." % (code, (": " + said) if said else "")
+        return {"ok": False, "summary": "Not merged: " + why}
+
+    # ---- word of new work on GitHub ----------------------------------------
+    #
+    # A branch that waits on GitHub is marked "new" on the page when someone else has put it there
+    # or changed it, has opened its pull request, or has changed what that asks, since the person
+    # last looked at it on this Mac.  What was looked at is noted in one small file among the panel's
+    # own notes.  Work of the person's own, and a state this Mac already holds, is never news.
+
+    def _seen_paths(self):
+        """Where the note of what was seen lies: in the project's folder .lake when Git leaves that
+        alone (it holds what Lean builds), otherwise among the temporary files of this Mac.  The
+        place to write to comes first."""
+        temp = os.path.join(tempfile.gettempdir(), "lean-panel-seen-%s.json" % hashlib.sha1(self.root.encode("utf-8")).hexdigest()[:12])
+        if os.path.isdir(os.path.join(self.root, ".lake")):
+            r = self.git.git("check-ignore", "-q", "--", ".lake/panel-seen.json", background=True)
+            if r["code"] == 0:
+                return [os.path.join(self.root, ".lake", "panel-seen.json"), temp]
+        return [temp]
+
+    def _seen_load(self):
+        if self._seen is self._UNREAD:
+            self._seen = None
+            for path in self._seen_paths():
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict) and isinstance(data.get("branches"), dict):
+                        self._seen = {str(k): v for k, v in data["branches"].items() if isinstance(v, dict)}
+                        break
+                except (OSError, ValueError):
+                    pass
+        return self._seen
+
+    def _seen_store(self, branches):
+        self._seen = branches
+        path = self._seen_paths()[0]
+        try:
+            tmp = "%s.writing-%d" % (path, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"format": 1, "branches": branches}, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError:
+            pass                                    # the marks then last as long as the panel runs
+
+    def mark_seen(self, name):
+        """The person has looked at this branch as it now stands."""
+        with self._seen_lock:
+            seen, now = self._seen_load(), self._seen_now.get(name)
+            if seen is not None and now is not None and seen.get(name) != now:
+                seen[name] = dict(now)
+                self._seen_store(seen)
+        return {"ok": True}
+
+    def _arrivals(self, waiting, prs, local_sha, unseen):
+        """Which of the branches that wait hold something the person has not looked at on this Mac:
+        {name: "branch" (it is new there), "changes" (it has moved on), "pull" (its pull request was
+        opened) or "asked" (what that asks has changed)}."""
+        me = (self.git.identity().get("name") or "").strip()
+        by_head = {p.get("head"): p for p in prs or []}
+        with self._seen_lock:
+            seen = self._seen_load()
+            cur = {}
+            for w in waiting:
+                old = (seen or {}).get(w["name"]) or {}
+                if unseen:
+                    # The pull requests could not be read: as they were when last seen ("?": never seen).
+                    cur[w["name"]] = {"sha": w["sha"], "pr": old.get("pr", "?"), "asked": old.get("asked")}
+                else:
+                    p = by_head.get(w["name"])
+                    cur[w["name"]] = {"sha": w["sha"], "pr": p.get("number") if p else None,
+                                      "asked": (p.get("asked") or None) if p else None}
+            self._seen_now = cur
+            if seen is None:
+                # The first time on this Mac: what waits now is not news.  ("Now": once Git has asked
+                # GitHub what is there, which it does as the panel starts.)
+                if self.git.last_fetch.get("time") is None and time.time() - self.started < 30:
+                    return {}
+                self._seen_store({k: dict(v) for k, v in cur.items()})
+                return {}
+            new, changed = {}, False
+            for w in waiting:
+                name = w["name"]
+                c, s = cur[name], seen.get(name)
+                mine = bool(me) and w.get("author") == me
+                have = local_sha.get(name) == c["sha"]
+                has_pr = c["pr"] not in (None, "?")
+                what = None
+                if s is None:
+                    what = None if (mine or have) else "branch"
+                elif s.get("sha") != c["sha"]:
+                    what = None if (mine or have) else "changes"
+                elif s.get("pr") == "?":
+                    what = None                     # whether it had a pull request was not known then: no news now
+                elif has_pr and c["pr"] != s.get("pr"):
+                    what = None if mine else "pull"
+                elif has_pr and c["asked"] != (s.get("asked") or None):
+                    what = None if mine else "asked"
+                if what:
+                    new[name] = what
+                elif s != c:
+                    seen[name], changed = dict(c), True
+            if len(seen) > 300:                     # (never in practice) forget branches that no longer wait
+                for name in [n for n in seen if n not in cur]:
+                    del seen[name]
+                changed = True
+            if changed:
+                self._seen_store(seen)
+            return new
 
     # ---- Mathlib's compiled files ----------------------------------------
 
@@ -4241,6 +5048,7 @@ class App:
         if st["ok"]:
             b = self.git.branches()
             shas = b.pop("remote_sha")
+            local_shas = b.pop("local_sha")
             remote_sha = shas.get(st["branch"]) or ""
             g["branches"] = b
             # The work that waits on GitHub changes only when a branch there does.
@@ -4275,6 +5083,13 @@ class App:
                 self._follow_if_running(gh, st["branch"], remote_sha, now)
             except Exception:
                 self.errors.append(traceback.format_exc())
+            # Which of the work that waits is news to the person on this Mac.
+            try:
+                news = self._arrivals(g["waiting"], gh.get("prs"), local_shas, gh.get("unseen"))
+            except Exception:
+                self.errors.append(traceback.format_exc())
+                news = {}
+            g["waiting"] = [dict(w, new=news.get(w["name"])) for w in g["waiting"]]
         out = {"panel": {"version": VERSION, "newer": newer_version(), "python": platform.python_version(), "system": platform.platform()},
                "project": info, "git": g, "github": gh,
                "lean": self.lean.status(), "build": {k: v for k, v in self.build_state.items()},
@@ -4309,8 +5124,11 @@ class App:
                 lines.append("Compared with %s on GitHub: %s has %d change(s) that this branch lacks; this branch has %d that %s lacks"
                              % (da["name"], da["name"], da["count"], da["own"], da["name"]))
             wt = self.git.waiting(st.get("default") or "main")
+            # (which of them the page marks "new", as of its last question: see _arrivals)
+            seen, cur = self._seen, self._seen_now
+            fresh = lambda w: isinstance(seen, dict) and w["name"] in cur and seen.get(w["name"]) != cur[w["name"]]
             lines.append("Branches on GitHub not yet in %s: %s" % (st.get("default"), ", ".join(
-                "%s (%d change(s), last by %s)" % (w["name"], w["ahead"], w["author"]) for w in wt) or "none"))
+                "%s (%d change(s), last by %s%s)" % (w["name"], w["ahead"], w["author"], "; marked new" if fresh(w) else "") for w in wt) or "none"))
         r = self.git.git("status", "--short", "--branch", background=True)
         lines += ["git status --short --branch:", r["out"].rstrip() or r["err"].rstrip()]
         lf = self.git.last_fetch
@@ -4386,9 +5204,12 @@ class App:
         while not self.stopping.is_set():
             now = time.time()
             try:
-                if now >= next_fetch:
-                    next_fetch = now + 300
-                    self._auto_fetch()
+                if now >= next_fetch or self._fetch_soon:
+                    soon, self._fetch_soon = self._fetch_soon, False
+                    if self._auto_fetch() is None and soon:
+                        self._fetch_soon = True         # an action was running: once it has ended
+                    else:
+                        next_fetch = now + 300
                 if now >= first_look:
                     why = self._gh_due(time.time())
                     if why:
@@ -4556,6 +5377,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"diff": redact(app.git.diff(q.get("path") or None))})
             if u.path == "/api/report":
                 return self._json(200, {"report": app.report()})
+            if u.path == "/api/pull":
+                return self._json(200, app.pull_page(q.get("number"), comments=q.get("comments") != "0", fresh=q.get("fresh") == "1"))
             if u.path == "/api/newfile/plan":
                 return self._json(200, app.new_file_plan(q.get("path", "")))
             if u.path == "/api/log/today":
@@ -4614,6 +5437,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, res)
             if u.path == "/api/action":
                 return self._json(200, app.do_action(body))
+            if u.path == "/api/seen":
+                return self._json(200, app.mark_seen(str(body.get("branch") or "")))
             if u.path == "/api/quit":
                 self._json(200, {"ok": True})
                 threading.Thread(target=_quit_soon, args=(app,), daemon=True).start()

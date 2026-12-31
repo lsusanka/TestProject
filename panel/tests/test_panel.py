@@ -6,6 +6,7 @@ The Lean tests are skipped when the program `lake` is not on the PATH.
 A local folder stands in for GitHub, so nothing here touches the network.
 """
 import collections
+import hashlib
 import http.server
 import json
 import os
@@ -105,6 +106,10 @@ class Sandbox:
 
     def close(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
+        # the panel's note of what was looked at, which lies among the temporary files when the project has no folder .lake
+        note = os.path.join(tempfile.gettempdir(), "lean-panel-seen-%s.json" % hashlib.sha1(os.path.realpath(self.work).encode("utf-8")).hexdigest()[:12])
+        if os.path.exists(note):
+            os.unlink(note)
 
 
 class GitTests(unittest.TestCase):
@@ -696,6 +701,28 @@ class PageTests(unittest.TestCase):
         # takes a text for a complaint, showed the name under the field and stayed open.  (Found 28 December 2026.)
         self.assertNotIn("? input.value.trim() :", self.js)
         self.assertIn("branch: pick.name", self.js)
+
+    def test_version_0_10_has_its_places(self):
+        for word in ('id="pull"', 'id="pullBar"', 'id="pullTitle"', 'id="pullWhen"', 'id="pullBody"', 'id="pullMergeBtn"', 'id="pullAgainBtn"', 'id="pullBackBtn"'):
+            self.assertIn(word, self.html)
+        for word in ('"/api/pull?number="', '"/api/seen"', 'doAction("merge", { number: p.number, sha: p.sha })', "function watchArrivals(", "function renderPull()",
+                     "function mergeFlow()", "function pullLink(", "function markSeen(", '"Asked: " + pr.asked', '"Paper: " + r.paper',
+                     '"Worked examples that mention it ("', "By the paper's numbering", 'merge: "Merge"'):
+            self.assertIn(word, self.js)
+        # the merge is asked for in one place only, and only after the window that asks was answered with "go";
+        # in that window the Return key is Cancel
+        self.assertEqual(self.js.count('doAction("merge"'), 1)
+        self.assertIn('{ label: "Cancel", value: null, focus: true }, { label: "Merge into " + p.default, value: "go", primary: true, id: "merge" }', self.js)
+        self.assertIn('d.querySelector("button[data-focus]") ||', self.js)
+        self.assertIn('if (pick !== "go") return;\n    const res = await doAction("merge"', self.js)
+        # a pull request's words come from GitHub, written by anyone: they reach the page through the same
+        # drawing of text as Lean's descriptions (see test_what_lean_and_git_say_is_drawn_as_text)
+        self.assertIn("mdNodes(mdBlocks(p.body, true))", self.js)
+        self.assertIn("mdNodes(mdBlocks(c.body, true))", self.js)
+        with open(os.path.join(PANEL_DIR, "page", "style.css"), "r", encoding="utf-8") as f:
+            css = f.read()
+        for word in ("#review, #pull {", "#reviewBody, #pullBody {", ".newtag {", ".waiting.fresh {", "table.rtable"):
+            self.assertIn(word, css)
 
     def test_version_0_9_4_has_its_places(self):
         for word in ('data-act="review"', 'id="review"', 'id="reviewTitle"', 'id="reviewWhen"', 'id="reviewBody"', 'id="reviewCopyBtn"',
@@ -1539,6 +1566,184 @@ class ReviewTextTests(unittest.TestCase):
         self.assertNotIn("## Axioms", t)
 
 
+DEMO2 = """namespace Demo
+
+/-- A thing with a point.
+Paper: Definition 2.1 -/
+structure Thing where
+  /-- the point -/
+  pt : Nat
+
+infixl:65 " ⋆ " => Nat.add
+
+/-- Twice. Paper: Definition 2.10 -/
+def twice (n : Nat) : Nat := n ⋆ n
+
+/-- Half, rounded down. -/
+def half (n : Nat) : Nat := n / 2
+
+/-- Twice two is four.
+
+Paper: Lemma 2.9 -/
+theorem twice_two :
+    twice 2 = 4 := by
+  rfl
+
+example : twice 3 = 6 := rfl
+
+-- example : half 4 = 2 := rfl      (a comment is not an example)
+
+example (t : Thing) (h : t.pt = 1) :
+    twice t.pt = 2 := by
+  sorry
+
+example : (1 : Nat) ⋆ 1 = 2 := rfl
+
+end Demo
+""".split("\n")
+
+
+def demo2_listing():
+    """What Lean would say of DEMO2.  Of its three examples Lean says nothing: it checks them and forgets them."""
+    cs = [
+        const("Demo.Thing", "structure", [3, 0, 7, 10, 5, 10, 5, 15], ctors=["Demo.Thing.mk"], sig="Demo.Thing : Type", doc="A thing with a point.\nPaper: Definition 2.1"),
+        const("Demo.Thing.mk", "constructor", [5, 10, 5, 15, 5, 10, 5, 15], tu=["Demo.Thing"]),
+        const("Demo.Thing.pt", "definition", [7, 2, 7, 4, 7, 2, 7, 4], proj=True, tu=["Demo.Thing"], vu=["Demo.Thing"], sig="Demo.Thing.pt (self : Thing) : Nat", doc="the point"),
+        const("Demo.term_⋆_", "definition", [9, 0, 9, 26, 9, 0, 9, 26]),
+        const("Demo.twice", "definition", [11, 0, 12, 33, 12, 4, 12, 9], sig="Demo.twice (n : Nat) : Nat", doc="Twice. Paper: Definition 2.10"),
+        const("Demo.half", "definition", [14, 0, 15, 32, 15, 4, 15, 8], sig="Demo.half (n : Nat) : Nat", doc="Half, rounded down."),
+        const("Demo.twice_two", "theorem", [17, 0, 22, 5, 20, 8, 20, 17], tu=["Demo.twice"], sig="Demo.twice_two : twice 2 = 4", doc="Twice two is four.\n\nPaper: Lemma 2.9"),
+    ]
+    listing = {"format": panel.REVIEW_FORMAT, "lean": "4.0.0", "read": ["Demo"], "files": {"Demo": "Demo.lean"},
+               "consts": {c["name"]: c for c in cs}, "failed": []}
+    listing["results"] = panel.Review.shape(listing, lambda path: DEMO2)
+    return listing
+
+
+class ReviewMeaningTests(unittest.TestCase):
+    """Version 0.10: what the review shows to tie the Lean text to the paper."""
+
+    def test_the_place_in_the_paper(self):
+        for doc, place in (("The degree. Paper: Definition 2.1", "Definition 2.1"), ("x\n  Paper: [M2] Theorem 3.2 (ii)\ny", "[M2] Theorem 3.2 (ii)"),
+                           ("**Paper:** Lemma 4", "Lemma 4"), ("- Paper : Prop. 5.1  ", "Prop. 5.1"), ("(Paper: Remark 2)", "Remark 2"),
+                           ("see the paper: not this", None), ("Newspaper: no", None), ("Paper:", None), ("", None), (None, None),
+                           ("Paper: " + "x" * 300, "x" * 120)):
+            self.assertEqual(panel.paper_of(doc), place, doc)
+        # the paper's own order: by number, read as numbers, whatever the kind; a second paper after the first
+        places = ["Theorem 3.2", "Lemma 3.1", "Definition 2.10", "Definition 2.9", "[M2] Theorem 1.1", "equation (3.4)", "the introduction", "Theorem 10.1", "Corollary 3.2"]
+        self.assertEqual(sorted(places, key=panel.paper_key),
+                         ["Definition 2.9", "Definition 2.10", "Lemma 3.1", "Corollary 3.2", "Theorem 3.2", "equation (3.4)", "Theorem 10.1",
+                          "[M2] Theorem 1.1", "the introduction"])
+        res = demo2_listing()["results"]
+        self.assertEqual([(r["name"], r["paper"]) for r in res],
+                         [("Demo.Thing", "Definition 2.1"), ("Demo.Thing.pt", None), (None, None), ("Demo.twice", "Definition 2.10"),
+                          ("Demo.half", None), ("Demo.twice_two", "Lemma 2.9")])
+        views = [panel.Review.view(r, state=panel.Review.state_words(r)) for r in res]
+        self.assertEqual([(p["paper"], p["name"], p["kind"], p["path"], p["line"], p["state"]) for p in panel.Review.by_paper(views)],
+                         [("Definition 2.1", "Demo.Thing", "structure", "Demo.lean", 5, "Complete · no axioms"),
+                          ("Lemma 2.9", "Demo.twice_two", "theorem", "Demo.lean", 20, "Proved · no axioms"),
+                          ("Definition 2.10", "Demo.twice", "definition", "Demo.lean", 12, "Complete · no axioms")])
+        # what the comment says is shown as it is written: the line stays in the comment
+        self.assertEqual(views[0]["doc"], "A thing with a point.\nPaper: Definition 2.1")
+
+    def test_reading_a_file_for_its_examples(self):
+        src = ("namespace T\nvariable {V : Type} (G : Graph V)\n  (f g : V → Int)\n\n/- a comment with example : fake := rfl\n   over two lines -/\n"
+               "example : K3.deg 0 = 2 := by decide   -- sorry in a comment\n\nexample (v : Fin 3) :\n    deg K3 v = 2 := by\n  sorry\n\n"
+               "@[simp] example : (2 : Nat) + 2 = 4 :=\nby norm_num\n\nexample : \"example : x := sorry\".length = 21 := rfl\n"
+               "  example : ∀ n : Nat, n = n := fun _ => rfl\nexample : ∃ m, m = 1 := ⟨1, rfl⟩\ntheorem t : True := trivial\nexampleNot : Nat := 1\nend T\n")
+        got = panel.worked_examples(src.split("\n"))
+        self.assertEqual([(e["line"], e["statement"], e["sorry"]) for e in got], [
+            (7, "example : K3.deg 0 = 2", False), (9, "example (v : Fin 3) : deg K3 v = 2", True), (13, "example : (2 : Nat) + 2 = 4", False),
+            (16, 'example : "example : x := sorry".length = 21', False), (17, "example : ∀ n : Nat, n = n", False), (18, "example : ∃ m, m = 1", False)])
+        self.assertEqual(got[3]["tokens"], ["length"])              # (what stands inside a string is no name)
+        self.assertEqual(got[0]["tokens"], ["K3.deg"])
+        # the names an example binds itself, and those that `variable` lines above it bind, are not things of the project
+        self.assertEqual(sorted(got[1]["bound"]), ["G", "V", "f", "g", "v"])
+        self.assertEqual((sorted(got[4]["bound"] - {"G", "V", "f", "g"}), sorted(got[5]["bound"] - {"G", "V", "f", "g"})), (["n"], ["m"]))
+        self.assertEqual(panel.blank_comments(['a -- b', 'x /- y', 'z -/ w /- /- n -/ -/ v', 's "q -- r" t']), ['a     ', 'x     ', '     w               v', 's "      " t'])
+        self.assertEqual(panel.worked_examples([]), [])
+
+    def test_worked_examples_are_tied_to_what_they_name(self):
+        new = demo2_listing()
+        res = {r["name"]: r for r in new["results"] if r["name"]}
+        self.assertEqual([(e["line"], e["statement"], e["sorry"], e["of"]) for e in new["examples"]], [
+            (24, "example : twice 3 = 6", False, ["Demo.twice"]),
+            (28, "example (t : Thing) (h : t.pt = 1) : twice t.pt = 2", True, ["Demo.Thing", "Demo.Thing.pt", "Demo.twice"]),
+            (32, "example : (1 : Nat) ⋆ 1 = 2", False, [])])
+        self.assertEqual({n: len(r["examples"]) for n, r in res.items()},
+                         {"Demo.Thing": 1, "Demo.Thing.pt": 1, "Demo.twice": 2, "Demo.half": 0, "Demo.twice_two": 0})
+        self.assertEqual(res["Demo.twice"]["examples"][1], {"path": "Demo.lean", "line": 28, "statement": "example (t : Thing) (h : t.pt = 1) : twice t.pt = 2", "sorry": True})
+        # by name: a fuller name, Lean's dot notation, a variable of the same name, a foreign namespace, a notation of the project
+        mk = lambda name, kind, **kw: dict({"id": name or "a notation", "name": name, "kind": kind, "sig": "", "examples": []}, **kw)
+        results = [mk("T.deg", "definition"), mk("T.K3", "definition"), mk("T.Flow", "structure"), mk("T.Flow.succ", "field"), mk("T.thm", "theorem"),
+                   mk("T.Op", "class"), mk("T.Op.op", "field"), mk(None, "notation", sig='infixl:70 " ⊗ " => Op.op'), mk("T.norm", "definition"),
+                   mk(None, "notation", sig='notation "‖" x "‖" => norm x')]
+        src = ("example : K3.deg 0 = 2 := rfl\nexample (v : Fin 3) : deg K3 v = 2 := rfl\nexample : Nat.succ 3 = 4 := rfl\n"
+               "example (deg : Nat) : deg = deg := rfl\nexample (G : Graph) : G.deg = 3 := rfl\nexample (f : Flow) : f.succ = f.succ := rfl\n"
+               "example : T.Flow.succ ⟨1⟩ = 1 := rfl\nexample : Other.deg = 3 := rfl\nexample : thm = thm := rfl\n"
+               "example : (2 : Int) ⊗ 3 = 5 := rfl\nexample : ‖(3 : Int)‖ = 3 := rfl\nexample : (2 : Int) + 3 = 5 := rfl\n")
+        found = panel.Review.examples({"files": {"T": "T.lean"}, "read": ["T"]}, results, lambda p: src.split("\n"))
+        self.assertEqual([e["of"] for e in found], [
+            ["T.K3", "T.deg"], ["T.K3", "T.deg"], [], [], ["T.deg"], ["T.Flow", "T.Flow.succ"], ["T.Flow", "T.Flow.succ"], [], [],
+            ["T.Op", "T.Op.op"], ["T.norm"], []])
+        # a file that Lean did not read holds no example of the project
+        self.assertEqual(panel.Review.examples({"files": {"T": "T.lean"}, "read": []}, results, lambda p: src.split("\n")), [])
+
+    def test_what_is_worth_a_look_about_examples(self):
+        new = demo2_listing()
+        views = [panel.Review.view(r, state=panel.Review.state_words(r)) for r in new["results"]]
+        flags = panel.Review.example_flags(views, new["examples"])
+        self.assertEqual([(f["kind"], f["text"].split(".")[0], f["items"]) for f in flags], [
+            ("warn", "Worked examples that contain sorry", ["Demo.lean, line 28: example (t : Thing) (h : t.pt = 1) : twice t.pt = 2"]),
+            ("info", "Definitions that no worked example mentions", ["Demo.half"])])
+        # every definition has one, and none is hollow: nothing to say
+        for v in views:
+            v["examples"] = [{"path": "Demo.lean", "line": 24, "statement": "example : twice 3 = 6", "sorry": False}]
+        self.assertEqual(panel.Review.example_flags(views, [e for e in new["examples"] if not e["sorry"]]), [])
+        # a definition that a file keeps to itself needs none; a theorem, a field and a notation are not definitions
+        views = [dict(v, examples=[], private=(v["name"] == "Demo.half")) for v in views]
+        self.assertEqual(panel.Review.example_flags(views, [])[0]["items"], ["Demo.Thing", "Demo.twice"])
+
+    def test_the_review_as_text_with_paper_and_examples(self):
+        new = demo2_listing()
+        res = [panel.Review.view(r, state=panel.Review.state_words(r)) for r in new["results"]]
+        d = {"made": 0, "panel": panel.VERSION, "project": "Demo", "by": "Larry Tester", "branch": "main", "default": "main",
+             "on_default": True, "head": "abc1234", "base": None, "mode": "none", "built": True, "listed": True,
+             "state": [{"kind": "ok", "text": "Lean's check passes."}], "changes": None, "waiting": [],
+             "axioms": {"text": "No result rests on an axiom.", "declared": [], "beyond": [], "standard": []},
+             "flags": panel.Review.example_flags(res, new["examples"]), "every": [{"path": "Demo.lean", "results": res}],
+             "counts": {"theorem": 1}, "total": len(res), "paper": panel.Review.by_paper(res), "examples": len(new["examples"])}
+        t = panel.Review.text(d)
+        for piece in ("## Worth a look\n\n- Worked examples that contain sorry. Lean accepts such an example without a proof, so it pins nothing down. "
+                      "They are not counted among the missing proofs.\n  - Demo.lean, line 28: example (t : Thing) (h : t.pt = 1) : twice t.pt = 2\n",
+                      "- Definitions that no worked example mentions.", "  - Demo.half\n",
+                      "## By the paper's numbering\n\nEach of these results names its place in the paper, on a line \"Paper: ...\" of its comment.\n\n"
+                      "| In the paper | In Lean | Where | State |\n| --- | --- | --- | --- |\n"
+                      "| Definition 2.1 | `Demo.Thing` (structure) | Demo.lean, line 5 | Complete · no axioms |\n"
+                      "| Lemma 2.9 | `Demo.twice_two` (theorem) | Demo.lean, line 20 | Proved · no axioms |\n"
+                      "| Definition 2.10 | `Demo.twice` (definition) | Demo.lean, line 12 | Complete · no axioms |\n",
+                      "**definition `Demo.twice`** (Demo.lean, line 12) · Complete · no axioms\n\n> Twice. Paper: Definition 2.10\n\n```lean\nDemo.twice (n : Nat) : Nat\n```\n\n"
+                      "Worked examples that mention it (2):\n\n- `example : twice 3 = 6` (Demo.lean, line 24)\n"
+                      "- `example (t : Thing) (h : t.pt = 1) : twice t.pt = 2` (Demo.lean, line 28) — contains sorry\n"):
+            self.assertIn(piece, t)
+        self.assertLess(t.index("## Worth a look"), t.index("## By the paper's numbering"))
+        self.assertLess(t.index("## By the paper's numbering"), t.index("## Every result of the project"))
+        self.assertNotIn("Worked examples that mention it", t.split("**definition `Demo.half`**")[1].split("**theorem")[0])
+        # many examples for one result: the first dozen, and how many more
+        res[3]["examples"] = [{"path": "Demo.lean", "line": n, "statement": "example : twice %d = %d" % (n, 2 * n), "sorry": False} for n in range(1, 16)]
+        t = panel.Review.text(d)
+        self.assertIn("Worked examples that mention it (15):", t)
+        self.assertIn("- `example : twice 12 = 24` (Demo.lean, line 12)\n- ... and 3 more\n", t)
+        self.assertNotIn("twice 13 = 26", t)
+        # a review of a project without either says nothing of them
+        d.update(paper=[], flags=[])
+        for r in res:
+            r["examples"] = []
+        t = panel.Review.text(d)
+        self.assertNotIn("paper's numbering", t)
+        self.assertNotIn("Worked examples", t)
+
+
 class AnswerTests(unittest.TestCase):
     def test_the_three_shapes_of_an_answer_from_lean(self):
         said = panel.Lean._said
@@ -1841,13 +2046,63 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
     auth = []               # the sign-in that came with each request (None: none)
     good = None             # the token that this GitHub accepts
     signed_left = 5000      # its count for the signed-in person
+    # Pull request #7 itself (version 0.10)
+    body = None             # its description
+    draft = False
+    base = "main"           # the branch it asks to go into
+    head_repo = "o/r"       # the repository in which its branch lies
+    pr_sha = None           # the change its branch stands at on GitHub (None: the one that was sent)
+    pr_state = "open"
+    mergeable = True        # whether GitHub can merge it (None: GitHub has not worked that out yet)
+    mergeable_late = 0      # to this many questions about it GitHub still answers "not worked out yet"
+    mergeable_state = "clean"   # GitHub's own word for how things stand with a merge ("blocked": its rules hold it back)
+    comments = []           # what was written under it
+    reviews = []
+    more_pulls = []         # further pull requests that are open
+    more_runs = []          # further rebuilds on GitHub's list
+    merges = []             # every request to merge that arrived: (the sign-in, what was sent)
+    merge_code = None       # the code this GitHub refuses a merge with (None: it merges)
+    merge_message = ""
+    on_merge = None         # what a merge does in the stand-in for GitHub's repository; answers with main's new change
 
     @classmethod
     def fresh(cls):
         cls.mode, cls.pull, cls.left, cls.reset_in, cls.began, cls.no_pulls = "normal", None, None, 1800, None, False
         cls.good, cls.signed_left = None, 5000
+        cls.body, cls.draft, cls.base, cls.head_repo, cls.pr_sha, cls.pr_state, cls.mergeable = None, False, "main", "o/r", None, "open", True
+        cls.comments, cls.reviews, cls.more_pulls, cls.more_runs, cls.mergeable_late, cls.mergeable_state = [], [], [], [], 0, "clean"
+        cls.merge_code, cls.merge_message, cls.on_merge = None, "", None
         del cls.paths[:]
         del cls.auth[:]
+        del cls.merges[:]
+
+    @classmethod
+    def pull_item(cls):
+        return {"number": 7, "title": "My work", "html_url": "https://github.com/o/r/pull/7", "state": cls.pr_state,
+                "head": {"ref": "work-1", "sha": cls.pr_sha or cls.sha, "repo": {"full_name": cls.head_repo}},
+                "base": {"ref": cls.base, "repo": {"full_name": "o/r"}}, "user": {"login": "someone"}, "draft": cls.draft,
+                "body": cls.body, "created_at": "2026-12-19T00:03:00Z", "updated_at": "2026-12-19T00:04:00Z"}
+
+    def do_PUT(self):
+        FakeGitHub.hits += 1
+        FakeGitHub.paths.append("PUT " + self.path)
+        sign_in = self.headers.get("Authorization")
+        try:
+            sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode() or "null")
+        except ValueError:
+            sent = "not JSON"
+        FakeGitHub.merges.append((sign_in, sent))
+        if not self.path.endswith("/repos/o/r/pulls/7/merge"):
+            return self.reply(404, {"message": "Not Found"})
+        if sign_in != "Bearer %s" % FakeGitHub.good:
+            return self.reply(401, {"message": "Bad credentials"})
+        if FakeGitHub.merge_code:
+            return self.reply(FakeGitHub.merge_code, {"message": FakeGitHub.merge_message})
+        if not isinstance(sent, dict) or sent.get("sha") != (FakeGitHub.pr_sha or FakeGitHub.sha):
+            return self.reply(409, {"message": "Head branch was modified. Review and try the merge again."})
+        new = FakeGitHub.on_merge() if FakeGitHub.on_merge else "0" * 40
+        FakeGitHub.pr_state = "merged"
+        return self.reply(200, {"sha": new, "merged": True, "message": "Pull Request successfully merged"})
 
     def do_GET(self):
         FakeGitHub.hits += 1
@@ -1879,12 +2134,23 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
                                   {"X-RateLimit-Limit": "60", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset})
             FakeGitHub.left -= 1
             count = {"X-RateLimit-Limit": "60", "X-RateLimit-Remaining": str(FakeGitHub.left), "X-RateLimit-Reset": reset}
+        bare = self.path.split("?")[0]
+        if bare.endswith("/issues/7/comments"):
+            return self.reply(200, FakeGitHub.comments, count)
+        if bare.endswith("/pulls/7/reviews"):
+            return self.reply(200, FakeGitHub.reviews, count)
+        if bare.endswith("/pulls/7"):
+            can = FakeGitHub.mergeable
+            if FakeGitHub.mergeable_late > 0:
+                FakeGitHub.mergeable_late -= 1
+                can = None
+            return self.reply(200, dict(FakeGitHub.pull_item(), merged=FakeGitHub.pr_state == "merged", mergeable=can,
+                                        mergeable_state=FakeGitHub.mergeable_state), count)
         if "/pulls" in self.path:
-            etag = '"pulls-0"' if FakeGitHub.no_pulls else '"pulls-1"'
+            pulls = [] if FakeGitHub.no_pulls else ([FakeGitHub.pull_item()] if FakeGitHub.pr_state == "open" else []) + list(FakeGitHub.more_pulls)
+            etag = '"pulls-%s"' % hashlib.sha1(json.dumps(pulls, sort_keys=True).encode()).hexdigest()[:12]
             if self.headers.get("If-None-Match") == etag:
                 return self.reply(304, None, count)
-            pulls = [] if FakeGitHub.no_pulls else [{"number": 7, "title": "My work", "html_url": "https://github.com/o/r/pull/7",
-                                                     "head": {"ref": "work-1"}, "base": {"ref": "main"}, "user": {"login": "someone"}}]
             return self.reply(200, pulls, dict(count, ETag=etag))
         if "/actions/runs" in self.path:
             runs = [{"head_branch": "work-1", "head_sha": FakeGitHub.sha, "status": "completed",
@@ -1906,7 +2172,7 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
                                 "html_url": "https://github.com/o/r/actions/runs/2", "created_at": "2026-12-19T00:05:00Z",
                                 "run_started_at": "2026-12-19T00:05:01Z", "updated_at": "2026-12-19T00:05:41Z",
                                 "name": "Lean build", "event": "pull_request"})
-            return self.reply(200, {"workflow_runs": runs}, count)
+            return self.reply(200, {"workflow_runs": runs + list(FakeGitHub.more_runs)}, count)
         return self.reply(404, {})
 
     def reply(self, code, obj, headers=None):
@@ -2482,11 +2748,8 @@ class ReadingTests(GitHubCase):
         self.assertIn("pull requests and rebuilds last read: " + time.strftime("%H:%M:%S", time.localtime(self.t0)), rep)
 
 
-@unittest.skipUnless(shutil.which("curl"), "curl is not installed")
-class SignedTests(GitHubCase):
-    """Readings signed with the GitHub token that Git keeps (version 0.9.2).  Signed, a reading is
-    counted for the person, 5,000 an hour, and not for the internet address, 60 an hour for everyone
-    there.  The token of these tests is made up, and Git keeps it in a file of the test."""
+class SignedCase(GitHubCase):
+    """A project for which Git keeps a GitHub token.  The token is made up, and Git keeps it in a file of the test."""
 
     TOKEN = "ghp_" + "panelTest0123456789abcdefghijklmnopqr"[:36]
 
@@ -2514,6 +2777,13 @@ class SignedTests(GitHubCase):
         """What Git keeps as the sign-in for github.com."""
         with open(self.creds, "w") as f:
             f.write("https://someone:%s@github.com\n" % token if token else "")
+
+
+@unittest.skipUnless(shutil.which("curl"), "curl is not installed")
+class SignedTests(SignedCase):
+    """Readings signed with the GitHub token that Git keeps (version 0.9.2).  Signed, a reading is
+    counted for the person, 5,000 an hour, and not for the internet address, 60 an hour for everyone
+    there."""
 
     def test_the_token_goes_to_github_and_nowhere_else(self):
         self.assertEqual((self.step(0, shown=True), self.asked()), ("full", "PR"))
@@ -2732,6 +3002,534 @@ class SignedTests(GitHubCase):
         self.assertIn("GitHub does not show this repository without a sign-in", self.app.github.data["error"])
 
 
+@unittest.skipUnless(shutil.which("curl"), "curl is not installed")
+class PullTests(SignedCase):
+    """Version 0.10: a pull request on the panel's own page, what it asks, and the merge."""
+
+    def setUp(self):
+        super().setUp()
+        FakeGitHub.pull = "success"             # GitHub rebuilt the change alone, and as main would be after the merge
+        self.sha = FakeGitHub.sha
+        self.app._gh_look("full", time.time())
+
+    def page(self, **kw):
+        return self.app.pull_page(7, **kw)
+
+    def merge(self, sha=None):
+        return self.app.do_action({"name": "merge", "number": 7, "sha": sha or self.sha})
+
+    def merges_on_github(self):
+        """Make the stand-in do what GitHub does at a merge: put the branch into main."""
+        def go():
+            sh(["git", "fetch", "-q", "origin"], self.sb.other)
+            sh(["git", "checkout", "-q", "main"], self.sb.other)
+            sh(["git", "merge", "-q", "--no-ff", "-m", "Merge pull request #7 from o/work-1", "origin/work-1"], self.sb.other)
+            sh(["git", "push", "-q", "origin", "main"], self.sb.other)
+            return sh(["git", "rev-parse", "HEAD"], self.sb.other).strip()
+        FakeGitHub.on_merge = staticmethod(go)
+
+    def test_what_a_pull_request_asks(self):
+        for body, asked in (("Asked: approve the two statements.\n\nThey are in `notes.md`.", "approve the two statements."),
+                            ("\n\n**Asked:** read and merge\nmore", "read and merge"),
+                            ("asked of you : nothing yet; work in progress.  ", "nothing yet; work in progress."),
+                            ("Some text first.\nAsked: no", None), ("Asked:", None), ("", None), (None, None),
+                            ("Asked: approve the statement of `left_group` in `Preview/LeftGroup.lean`.", "approve the statement of left_group in Preview/LeftGroup.lean."),
+                            ("Asked: " + "x" * 400, "x" * 300)):
+            self.assertEqual(panel.GitHub.asked_of(body), asked, body)
+        FakeGitHub.body = "Asked: approve the two statements.\n\nThe statements are in notes.md, and here is a long text: " + "lorem " * 200
+        self.app.github.refresh()
+        st = self.app.state()
+        pr = st["github"]["pr"]
+        self.assertEqual((pr["number"], pr["asked"], pr["sha"], pr["same_repo"], pr["draft"]), (7, "approve the two statements.", self.sha, True, False))
+        self.assertEqual(st["github"]["prs"][0]["asked"], "approve the two statements.")
+        # the description itself stays with the program: the page asks for it when it shows the pull request
+        self.assertNotIn("body", pr)
+        self.assertNotIn("lorem lorem", json.dumps(st))
+        self.assertIn("lorem lorem", self.app.github.data["prs"][0]["body"])
+        # without the line, nothing is asked
+        FakeGitHub.body = "Just some work."
+        self.app.github.refresh()
+        self.assertIsNone(self.app.state()["github"]["pr"]["asked"])
+
+    def test_the_page_of_a_pull_request(self):
+        FakeGitHub.body = "Asked: read and merge.\n\nA first line\nand a second.\n\n<script>alert(1)</script>\n"
+        FakeGitHub.comments = [{"user": {"login": "claude-helper"}, "created_at": "2026-12-19T00:10:00Z", "body": "From Claude: the rebuild passed."}]
+        FakeGitHub.reviews = [{"user": {"login": "reader-one"}, "state": "APPROVED", "submitted_at": "2026-12-19T00:09:00Z", "body": ""},
+                              {"user": {"login": "reader-one"}, "state": "PENDING", "submitted_at": None, "body": "not sent yet"},
+                              {"user": {"login": "reader-two"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-19T00:11:00Z", "body": "Line 3 first."}]
+        self.app._gh_look("full", time.time())
+        del FakeGitHub.paths[:]
+        p = self.page()
+        self.assertEqual((p["ok"], p["number"], p["title"], p["author"], p["head"], p["base"], p["default"]), (True, 7, "My work", "someone", "work-1", "main", "main"))
+        self.assertEqual((p["asked"], p["body"], p["sha"], p["short"]), ("read and merge.", FakeGitHub.body, self.sha, self.sha[:7]))
+        self.assertEqual(p["url"], "https://github.com/o/r/pull/7")
+        self.assertEqual((p["created"], p["updated"]), (panel.iso_epoch("2026-12-19T00:03:00Z"), panel.iso_epoch("2026-12-19T00:04:00Z")))
+        # what was written under it, in the order of time; a review that was not sent is no word yet
+        self.assertEqual([(c["kind"], c["author"], c.get("state"), c["body"]) for c in p["comments"]],
+                         [("review", "reader-one", "approved", ""), ("comment", "claude-helper", None, "From Claude: the rebuild passed."),
+                          ("review", "reader-two", "asked for changes", "Line 3 first.")])
+        self.assertTrue(p["comments_read"])
+        self.assertIsNone(p["note"])
+        self.assertEqual([x.split("?")[0] for x in FakeGitHub.paths], ["/repos/o/r/pulls/7", "/repos/o/r/issues/7/comments", "/repos/o/r/pulls/7/reviews"])
+        self.assertEqual(set(FakeGitHub.auth[-3:]), {"Bearer " + self.TOKEN})
+        rep = self.app.report()
+        for piece in ("one pull request 200 signed", "comments 200 signed", "reviews 200 signed"):
+            self.assertIn(piece, rep)
+        # how things stand
+        facts = [(f["kind"], f["text"]) for f in p["facts"]]
+        self.assertEqual(facts[:3], [
+            ("ok", "GitHub's rebuild of this state (change %s) passed, alone and as main would be after the merge." % self.sha[:7]),
+            ("ok", "The branch does not clash with main: GitHub can merge it."),
+            ("ok", "This Mac holds this very state: it is the branch that is open.")])
+        self.assertEqual(facts[3], ("warn", "No review of this state has been made on this Mac. To make one: open the branch, then click Review."))
+        self.assertEqual((p["can_merge"], p["why_not"], p["signed"], p["on_it"]), (True, None, True, True))
+        # without the comments: one reading
+        del FakeGitHub.paths[:]
+        p = self.page(comments=False)
+        self.assertEqual((p["comments"], p["comments_read"], len(FakeGitHub.paths)), ([], False, 1))
+        # Read again: the list of pull requests and the rebuilds are read anew first, so that a rebuild that has
+        # ended meanwhile shows; and so they are when a pull request is shown a while after the last reading
+        FakeGitHub.mode = "failed"
+        self.assertTrue(self.page(comments=False)["can_merge"])
+        del FakeGitHub.paths[:]
+        p = self.page(comments=False, fresh=True)
+        self.assertEqual([x.split("?")[0] for x in FakeGitHub.paths], ["/repos/o/r/pulls", "/repos/o/r/actions/runs", "/repos/o/r/pulls/7"])
+        self.assertEqual((p["can_merge"], p["facts"][0]["kind"]), (False, "bad"))
+        FakeGitHub.mode = "normal"
+        self.app._gh_full -= panel.GH_PULL_FRESH + 1
+        del FakeGitHub.paths[:]
+        self.assertTrue(self.page(comments=False)["can_merge"])
+        self.assertEqual(len(FakeGitHub.paths), 3)
+        self.assertIn("a pull request was shown on the page", self.app.report())
+        # a pull request that is not open, and no number at all
+        r = self.app.pull_page(99)
+        self.assertEqual((r["ok"], r["number"]), (False, 99))
+        self.assertIn("Pull request #99 is not among the open ones", r["summary"])
+        self.assertRaises(ValueError, self.app.pull_page, "seven")
+        self.assertRaises(ValueError, self.app.pull_page, None)
+        # nothing of all this holds the token
+        for part in (self.TOKEN, self.TOKEN[4:24]):
+            self.assertNotIn(part, json.dumps(self.page()) + self.app.report())
+
+    def test_github_works_out_late_whether_it_can_merge(self):
+        # GitHub answers "not known yet" to the first question and works it out meanwhile.
+        self.addCleanup(setattr, panel, "PR_MERGEABLE_PAUSE", panel.PR_MERGEABLE_PAUSE)
+        panel.PR_MERGEABLE_PAUSE = 0.3
+        FakeGitHub.mergeable_late = 1
+        del FakeGitHub.paths[:]
+        t0 = time.time()
+        p = self.page(comments=False)
+        self.assertEqual([x.split("?")[0] for x in FakeGitHub.paths], ["/repos/o/r/pulls/7"] * 2)
+        self.assertGreaterEqual(time.time() - t0, 0.3)
+        self.assertIn(("ok", "The branch does not clash with main: GitHub can merge it."), [(f["kind"], f["text"]) for f in p["facts"]])
+        # and when it still does not know, the page says so and the panel may be asked all the same
+        FakeGitHub.mergeable_late = 5
+        p = self.page(comments=False)
+        self.assertEqual(FakeGitHub.mergeable_late, 3)             # (asked twice, not again and again)
+        self.assertIn(("info", "GitHub has not said yet whether the branch clashes with main. Click Read again in a moment."), [(f["kind"], f["text"]) for f in p["facts"]])
+        self.assertTrue(p["can_merge"])
+
+    def test_this_mac_and_the_state_on_github(self):
+        texts = lambda: [f["text"] for f in self.page(comments=False)["facts"]]
+        # a file changed and not recorded: the branch is open, but not in the state that GitHub holds
+        self.sb.write("notes.md", self.sb.read("notes.md") + "edit\n")
+        self.assertIn("The branch is open on this Mac, but not in this state: files are changed and not recorded.", texts())
+        sh(["git", "checkout", "-q", "--", "notes.md"], self.sb.work)
+        # on another branch
+        self.assertTrue(self.app.do_action({"name": "switch", "branch": "main"})["ok"])
+        t = texts()
+        self.assertIn("To read this state on this Mac: click the branch's name at the left, under On GitHub.", t)
+        # GitHub holds a newer state of the branch than Git has brought to this Mac
+        self.sb.other_commit("more.md", "x\n", "More from the other", branch="work-1")
+        FakeGitHub.pr_sha = sh(["git", "rev-parse", "HEAD"], self.sb.other).strip()
+        self.app.github.refresh()
+        p = self.page(comments=False)
+        self.assertIn("This Mac has not been told of this state of the branch yet. Click Get latest.", [f["text"] for f in p["facts"]])
+        self.assertEqual((p["can_merge"], p["sha"]), (False, FakeGitHub.pr_sha))           # (and GitHub has not rebuilt that state)
+        self.assertIn("GitHub has not rebuilt this state of the branch", p["why_not"])
+
+    def test_what_stops_a_merge(self):
+        other = sh(["git", "rev-parse", "HEAD~1"], self.sb.work).strip()
+        cases = [
+            (dict(mode="failed"), "GitHub's rebuild of this state (change %s) did not pass." % self.sha[:7]),
+            (dict(mode="running"), "GitHub's rebuild of this state (change %s) is still running." % self.sha[:7]),
+            (dict(pull="failure"), "did not pass"),
+            (dict(pull="running"), "is still running"),
+            (dict(pr_sha=other), "GitHub has not rebuilt this state of the branch (change %s)" % other[:7]),
+            (dict(pull=None, more_runs=[{"head_branch": "x", "head_sha": "e" * 40, "status": "completed", "conclusion": "success", "html_url": None,
+                                         "created_at": "2026-12-18T00:00:00Z", "run_started_at": "2026-12-18T00:00:00Z", "updated_at": "2026-12-18T00:01:00Z",
+                                         "name": "Lean build", "event": "pull_request"}]),
+             "GitHub's rebuild of this state as main would be after the merge is not on GitHub's list yet."),
+            (dict(draft=True), "It is marked as a draft on GitHub: not ready to be merged."),
+            (dict(base="release"), "It asks to put its branch into release. The panel merges only into main."),
+            (dict(head_repo="stranger/r"), "Its branch lies in a copy of the repository under another account."),
+        ]
+        for change, why in cases:
+            FakeGitHub.fresh()
+            FakeGitHub.good, FakeGitHub.pull = self.TOKEN, "success"
+            for k, v in change.items():
+                setattr(FakeGitHub, k, v)
+            self.app.github.refresh()
+            p = self.page(comments=False)
+            self.assertEqual(p["can_merge"], False, change)
+            self.assertIn(why, p["why_not"], change)
+            # and a click that came through all the same is refused by the program, before GitHub is asked
+            r = self.merge(sha=FakeGitHub.pr_sha or self.sha)
+            self.assertEqual((r["ok"], FakeGitHub.merges), (False, []), change)
+            self.assertTrue(r["summary"].startswith("Not merged. "), r["summary"])
+            self.assertIn(why, r["summary"])
+        # a rebuild of the branch alone is enough where GitHub makes no other
+        FakeGitHub.fresh()
+        FakeGitHub.good = self.TOKEN
+        self.app.github.refresh()
+        p = self.page(comments=False)
+        self.assertEqual((p["can_merge"], p["facts"][0]["text"]), (True, "GitHub's rebuild of this state (change %s) passed." % self.sha[:7]))
+        # GitHub says the branch clashes with main: the page will not offer the merge
+        FakeGitHub.mergeable = False
+        p = self.page(comments=False)
+        self.assertEqual((p["can_merge"], p["why_not"]), (False, "The branch clashes with main. Bring main into the branch first."))
+        self.assertIn(("bad", "GitHub reports that the branch clashes with main: both changed the same lines. Bring main into the branch first."),
+                      [(f["kind"], f["text"]) for f in p["facts"]])
+        # GitHub's rules for main hold it back (a required approval, say): the page says so; the click is left to
+        # the person, and GitHub answers it with its own words
+        FakeGitHub.mergeable, FakeGitHub.mergeable_state = True, "blocked"
+        p = self.page(comments=False)
+        texts = [(f["kind"], f["text"]) for f in p["facts"]]
+        self.assertIn(("ok", "The branch does not clash with main."), texts)
+        self.assertIn(("warn", "GitHub reports that its rules for main hold this pull request back: a required approval or check is missing. "
+                               "GitHub's page says which. If you merge now, GitHub will probably refuse and say why."), texts)
+        self.assertTrue(p["can_merge"])
+        FakeGitHub.merge_code, FakeGitHub.merge_message = 405, "At least 1 approving review is required by reviewers with write access."
+        r = self.merge()
+        self.assertEqual((r["ok"], len(FakeGitHub.merges)), (False, 1))
+        self.assertIn("GitHub cannot merge it as it stands (it says: At least 1 approving review is required by reviewers with write access.)", r["summary"])
+        FakeGitHub.merge_code, FakeGitHub.merge_message, FakeGitHub.mergeable_state = None, "", "clean"
+        del FakeGitHub.merges[:]
+        # it has been merged or closed since the list was read
+        FakeGitHub.mergeable, FakeGitHub.pr_state = True, "merged"
+        p = self.page(comments=False)
+        self.assertEqual((p["can_merge"], p["why_not"], p["facts"][0]["text"]), (False, "It is merged already.", "GitHub now shows this pull request as merged."))
+        r = self.merge()
+        self.assertEqual((r["ok"], r["summary"], FakeGitHub.merges), (False, "Not merged. Pull request #7 is not open on GitHub.", []))
+
+    def test_a_merge_needs_the_token_that_git_keeps(self):
+        self.keep(None)
+        FakeGitHub.left = 50                        # as GitHub does: an unsigned reading is counted for the internet address, 60 an hour
+        self.app.github.refresh()
+        self.app._gh_full -= 3600
+        del FakeGitHub.paths[:]
+        p = self.page(comments=False)
+        self.assertEqual(len(FakeGitHub.paths), 1)          # (not signed in: the rebuilds are read anew only at Read again)
+        self.assertEqual((p["can_merge"], p["signed"]), (False, False))
+        self.assertEqual(p["why_not"], "Merging needs the GitHub token that Git keeps for Send. Git keeps no GitHub token on this Mac.")
+        r = self.merge()
+        self.assertEqual((r["ok"], FakeGitHub.merges), (False, []))
+        self.assertEqual(r["summary"], "Not merged: merging needs the GitHub token that Git keeps for Send. Git keeps no GitHub token on this Mac.")
+        # a token that GitHub does not accept is offered once, for a reading, and never for the merge
+        self.keep("ghp_" + "notTheRightOne0123456789abcdefghijklmn"[:36])
+        self.app.github.refresh()
+        r = self.merge()
+        self.assertEqual((r["ok"], FakeGitHub.merges), (False, []))
+        self.assertIn("GitHub refused the sign-in that Git keeps for it", r["summary"])
+
+    def test_only_github_itself_is_asked_to_merge(self):
+        # A panel that reads from elsewhere than api.github.com (as this test's stand-in is, without the
+        # patch of the other tests) never signs anything, and so never asks for a merge.
+        del self.app.github.may_sign
+        r = self.merge()
+        self.assertEqual((r["ok"], FakeGitHub.merges), (False, []))
+        self.assertIn("This panel does not read from api.github.com.", r["summary"])
+        rec = []
+        self.assertEqual(self.app.github.put_merge(7, self.sha, self.TOKEN, rec)[0], None)
+        self.assertEqual((rec, FakeGitHub.merges, [x for x in self.ran if "PUT" in x]), ([], [], []))
+
+    def test_merge(self):
+        self.merges_on_github()
+        self.assertEqual([w["name"] for w in self.app.state()["git"]["waiting"]], ["work-1"])
+        r = self.merge()
+        self.assertEqual((r["ok"], r.get("merged"), r.get("stays")), (True, 7, True), r["summary"])
+        self.assertEqual(r["summary"], "Merged pull request #7 (branch work-1) into main. GitHub now rebuilds main. This Mac is still on the branch "
+                                       "work-1. To go on from the merged state: open main with the Branch button and click Get latest.")
+        # GitHub was asked once, signed, for exactly the state that the page had shown
+        self.assertEqual(FakeGitHub.merges, [("Bearer " + self.TOKEN, {"sha": self.sha, "merge_method": "merge"})])
+        # main on GitHub now holds the branch, and Git has told this Mac so: nothing waits any more
+        merged = sh(["git", "rev-parse", "origin/main"], self.sb.work).strip()
+        self.assertEqual(sh(["git", "merge-base", "--is-ancestor", self.sha, "origin/main"], self.sb.work), "")
+        st = r["state"]
+        self.assertEqual(st["git"]["waiting"], [])
+        # the panel follows GitHub's rebuild of main as it now stands
+        self.assertEqual((self.app._gh_watch or {}).get("sha"), merged)
+        # what was run is shown, without the token: on no command line, in no record, in no file but Git's own
+        cmds = st["activity"][-1]["commands"]
+        self.assertEqual(st["activity"][-1]["label"], "Merge pull request")
+        put = [c for c in cmds if c["cmd"].startswith("curl -X PUT")]
+        self.assertEqual(len(put), 1)
+        self.assertIn("/repos/o/r/pulls/7/merge   (asks GitHub to merge; signed with the token that Git keeps)", put[0]["cmd"])
+        self.assertEqual(put[0]["output"], "GitHub answered with code 200: Pull Request successfully merged")
+        ran = [x for x in self.ran if x.startswith("curl ") and "-X PUT" in x]
+        self.assertEqual(len(ran), 1)
+        self.assertIn(" -K - ", ran[0])
+        self.assertIn('"merge_method": "merge"', ran[0])
+        told = json.dumps(st) + self.app.report() + repr(self.ran) + repr(list(self.app.errors)) + repr(self.app.github.data) + repr(vars(self.app.github))
+        for part in (self.TOKEN, self.TOKEN[4:24], self.TOKEN[-16:]):
+            self.assertNotIn(part, told)
+        self.assertIn("merge 200 signed", self.app.report())
+        # the pull request is no longer open: a second click finds nothing to merge
+        r = self.merge()
+        self.assertEqual((r["ok"], r["summary"], len(FakeGitHub.merges)), (False, "Not merged. Pull request #7 is not open on GitHub.", 1))
+
+    def test_merge_from_main(self):
+        self.merges_on_github()
+        self.assertTrue(self.app.do_action({"name": "switch", "branch": "main"})["ok"])
+        r = self.merge()
+        self.assertEqual(r["summary"], "Merged pull request #7 (branch work-1) into main. GitHub now rebuilds main. "
+                                       "Click Get latest to bring the merged state to this Mac.")
+        self.assertEqual(r["state"]["git"]["behind"], 2)                   # the branch's change and the merge itself
+        self.assertTrue(self.app.do_action({"name": "get"})["ok"])
+        self.assertIn("mine", self.sb.read("notes.md"))
+
+    def test_the_branch_moved_after_the_page_read_it(self):
+        # The page shows one state; someone sends another before the click.  GitHub has rebuilt the newer
+        # state too, so nothing but the state itself differs.
+        shown = self.page(comments=False)["sha"]
+        self.sb.other_commit("more.md", "x\n", "More from the other", branch="work-1")
+        newer = sh(["git", "rev-parse", "HEAD"], self.sb.other).strip()
+        FakeGitHub.sha = FakeGitHub.pr_sha = newer
+        r = self.merge(sha=shown)
+        self.assertEqual((r["ok"], FakeGitHub.merges), (False, []))
+        self.assertEqual(r["summary"], "Not merged: the branch has changed on GitHub since this page read it. Click Read again, look at what is new, and merge then.")
+        # ... or in the very moment of the click: GitHub itself refuses, because the request names the state
+        FakeGitHub.merge_code, FakeGitHub.merge_message = 409, "Head branch was modified. Review and try the merge again."
+        r = self.merge(sha=newer)
+        self.assertEqual((r["ok"], len(FakeGitHub.merges)), (False, 1))
+        self.assertEqual(r["summary"], "Not merged: the branch changed on GitHub while the merge was asked for. Click Read again, look at what is new, and merge then.")
+        # a click without a state, or with something else in its place, merges nothing
+        for bad in (None, 7, "", {"sha": newer}):
+            r = self.app.do_action({"name": "merge", "number": 7, "sha": bad})
+            self.assertEqual((r["ok"], len(FakeGitHub.merges)), (False, 1), bad)
+        for bad in (None, "seven", [7]):
+            r = self.app.do_action({"name": "merge", "number": bad, "sha": newer})
+            self.assertEqual((r["ok"], r["summary"], len(FakeGitHub.merges)), (False, "Not merged: no pull request was named.", 1), bad)
+
+    def test_github_refuses_the_merge(self):
+        said = lambda: self.merge()["summary"]
+        FakeGitHub.merge_code, FakeGitHub.merge_message = 405, "Pull Request is not mergeable"
+        self.assertEqual(said(), "Not merged: GitHub cannot merge it as it stands (it says: Pull Request is not mergeable). "
+                                 "If the branch clashes with main, bring main into the branch first.")
+        FakeGitHub.merge_code, FakeGitHub.merge_message = 405, "At least 1 approving review is required by reviewers with write access."
+        self.assertIn("(it says: At least 1 approving review is required by reviewers with write access.)", said())
+        FakeGitHub.merge_code, FakeGitHub.merge_message = 403, "Resource not accessible by personal access token"
+        self.assertEqual(said(), "Not merged: GitHub does not let this sign-in merge here (it says: Resource not accessible by personal access token). "
+                                 "The token needs the scope repo, and the account the right to write to the repository.")
+        FakeGitHub.merge_code, FakeGitHub.merge_message = 500, ""
+        self.assertEqual(said(), "Not merged: GitHub answered with code 500.")
+        self.assertEqual(len(FakeGitHub.merges), 4)
+        self.assertTrue(all(m[0] == "Bearer " + self.TOKEN for m in FakeGitHub.merges))
+        # GitHub no longer accepts the sign-in: said once, and that token is not offered again
+        FakeGitHub.merge_code, FakeGitHub.merge_message = 401, "Bad credentials"
+        self.assertEqual(said(), "Not merged: GitHub refused the sign-in that Git keeps (the token may have expired).")
+        self.assertIsNone(self.app.github._token(time.time()))
+        self.assertEqual(len(FakeGitHub.merges), 5)
+        self.assertIn("merging needs the GitHub token that Git keeps for Send. GitHub refused the sign-in", said())
+        self.assertEqual(len(FakeGitHub.merges), 5)
+        # nothing was merged in all this
+        self.assertEqual(sh(["git", "rev-parse", "origin/main"], self.sb.other).strip(), sh(["git", "rev-parse", "main"], self.sb.work).strip())
+
+    def test_github_cannot_be_reached(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        r = self.merge()
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["summary"].startswith("Not merged: the panel could not read GitHub just now. Could not reach GitHub's public information"), r["summary"])
+        p = self.page()
+        self.assertIn("Could not reach GitHub's public information", p["note"])
+        self.assertEqual((p["ok"], p["title"], p["comments_read"]), (True, "My work", False))         # what was read before is still shown
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)                  # (for tearDown, which stops a server that runs)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def test_while_another_action_runs(self):
+        self.assertTrue(self.app.action_lock.acquire(False))
+        try:
+            r = self.merge()
+        finally:
+            self.app.action_lock.release()
+        self.assertEqual((r["ok"], r.get("busy"), FakeGitHub.merges), (False, True, []))
+
+
+@unittest.skipUnless(shutil.which("curl"), "curl is not installed")
+class ArrivalTests(GitHubCase):
+    """Version 0.10: word of work that someone else has put on GitHub."""
+
+    def setUp(self):
+        super().setUp()
+        self.app._gh_watch = None
+
+    def news(self, app=None):
+        """Git asks GitHub what is there, the pull requests are read, and the page asks for the state:
+        which of the branches that wait are marked new, and how."""
+        app = app or self.app
+        app.git.fetch([])
+        app.github.refresh()
+        return {w["name"]: w["new"] for w in app.state()["git"]["waiting"] if w.get("new")}
+
+    def theirs(self, name, n=1, new=False):
+        self.sb.other_commit("theirs-%s.md" % name, "line %d\n" % n, "Theirs %d" % n, branch=name, new_branch=new)
+        return sh(["git", "rev-parse", "HEAD"], self.sb.other).strip()
+
+    def pull_for(self, name, number, body):
+        return {"number": number, "title": "Their work", "html_url": "https://github.com/o/r/pull/%d" % number, "state": "open",
+                "head": {"ref": name, "sha": sh(["git", "rev-parse", "refs/heads/" + name], self.sb.other).strip(), "repo": {"full_name": "o/r"}},
+                "base": {"ref": "main", "repo": {"full_name": "o/r"}}, "user": {"login": "other"}, "draft": False, "body": body,
+                "created_at": "2026-12-19T01:00:00Z", "updated_at": "2026-12-19T01:00:00Z"}
+
+    def again(self):
+        """The panel is quit and started again."""
+        self.app.shutdown()
+        self.app = panel.App(self.sb.work)
+        self.app.git.remote_url = lambda: "https://github.com/o/r.git"
+        self.app._gh_watch = None
+        return self.app
+
+    def test_what_waits_at_the_first_start_is_no_news(self):
+        self.theirs("theirs-1", new=True)
+        # before Git has asked GitHub for the first time, nothing is noted and nothing is news
+        self.assertEqual([w.get("new") for w in self.app.state()["git"]["waiting"]], [None])
+        note = self.app._seen_paths()[0]
+        self.assertFalse(os.path.exists(note))
+        self.assertEqual(self.news(), {})
+        with open(note, encoding="utf-8") as f:
+            kept = json.load(f)
+        self.assertEqual(sorted(kept["branches"]), ["theirs-1", "work-1"])
+        self.assertEqual((kept["branches"]["work-1"]["pr"], kept["branches"]["theirs-1"]["pr"]), (7, None))
+        self.assertTrue(os.path.basename(note).startswith("lean-panel-seen-") and os.path.dirname(note) == tempfile.gettempdir())
+        self.assertEqual(sh(["git", "status", "--porcelain"], self.sb.work), "")
+        # and so it stays at the next start
+        self.assertEqual(self.news(self.again()), {})
+
+    def test_the_note_lies_with_what_lean_builds(self):
+        # Where the project has a folder .lake that Git leaves alone, the note lies there; otherwise it would
+        # be a file that Git wants recorded.
+        os.mkdir(os.path.join(self.sb.work, ".lake"))
+        self.assertEqual(self.app._seen_paths()[0], os.path.join(tempfile.gettempdir(), os.path.basename(self.app._seen_paths()[0])))
+        self.sb.write(".gitignore", ".lake\n")
+        sh(["git", "add", ".gitignore"], self.sb.work)
+        sh(["git", "commit", "-q", "-m", "Ignore what Lean builds"], self.sb.work)
+        self.assertEqual(self.app._seen_paths()[0], os.path.join(self.app.root, ".lake", "panel-seen.json"))
+        self.assertEqual(self.news(), {})
+        self.assertTrue(os.path.exists(os.path.join(self.sb.work, ".lake", "panel-seen.json")))
+        self.assertEqual(sh(["git", "status", "--porcelain"], self.sb.work), "")
+
+    def test_a_branch_from_someone_else_is_news_until_it_is_looked_at(self):
+        self.assertEqual(self.news(), {})
+        self.theirs("theirs-1", new=True)
+        self.assertEqual(self.news(), {"theirs-1": "branch"})
+        rows = {w["name"]: w for w in self.app.state()["git"]["waiting"]}
+        self.assertEqual((rows["theirs-1"]["author"], rows["work-1"]["new"]), ("Other Person", None))
+        self.assertIn("theirs-1 (1 change(s), last by Other Person; marked new), work-1 (1 change(s), last by Larry Tester)", self.app.report())
+        # it stays news over a restart, until it is looked at
+        self.assertEqual(self.news(self.again()), {"theirs-1": "branch"})
+        self.assertEqual(self.app.mark_seen("theirs-1"), {"ok": True})
+        self.assertEqual(self.news(), {})
+        self.assertEqual(self.news(self.again()), {})
+        # it moves on
+        self.theirs("theirs-1", 2)
+        self.assertEqual(self.news(), {"theirs-1": "changes"})
+        # opening the branch here is looking at it ...
+        self.assertTrue(self.app.do_action({"name": "switch", "branch": "theirs-1"})["ok"])
+        self.assertEqual(self.news(), {})
+        # ... but what arrives for it afterwards is news again, until Get latest has brought it
+        self.theirs("theirs-1", 3)
+        self.assertEqual(self.news(), {"theirs-1": "changes"})
+        self.assertTrue(self.app.do_action({"name": "get"})["ok"])
+        self.assertEqual(self.news(), {})
+        # its pull request is opened
+        FakeGitHub.more_pulls = [self.pull_for("theirs-1", 8, "Asked: read the two statements.")]
+        self.assertEqual(self.news(), {"theirs-1": "pull"})
+        st = self.app.state()
+        self.assertEqual([(p["number"], p["asked"]) for p in st["github"]["prs"]], [(7, None), (8, "read the two statements.")])
+        self.app.mark_seen("theirs-1")
+        self.assertEqual(self.news(), {})
+        # what it asks changes; showing the pull request on the page is looking at it
+        FakeGitHub.more_pulls = [self.pull_for("theirs-1", 8, "Asked: merge when you have read it.")]
+        self.assertEqual(self.news(), {"theirs-1": "asked"})
+        self.assertEqual(self.app.pull_page(8, comments=False)["asked"], "merge when you have read it.")
+        self.assertEqual(self.news(), {})
+        # a mark for a branch that is not there changes nothing
+        self.assertEqual(self.app.mark_seen("no-such-branch"), {"ok": True})
+        self.assertEqual(self.app.errors, collections.deque(maxlen=20))
+
+    def test_my_own_work_is_no_news(self):
+        self.assertEqual(self.news(), {})
+        # sent from another of my computers: the same name stands on the changes
+        Sandbox.ident(self.sb.other, "Larry Tester")
+        self.theirs("mine-elsewhere", new=True)
+        self.assertEqual(self.news(), {})
+        self.theirs("mine-elsewhere", 2)
+        FakeGitHub.more_pulls = [self.pull_for("mine-elsewhere", 9, "Asked: nothing.")]
+        self.assertEqual(self.news(), {})
+        # my own branch of this Mac: sending it, and opening its pull request, is no news either
+        self.send_more()
+        self.assertEqual(self.news(), {})
+
+    def test_pull_requests_that_could_not_be_read_are_no_news_later(self):
+        self.theirs("theirs-1", new=True)
+        FakeGitHub.more_pulls = [self.pull_for("theirs-1", 8, "Asked: read it.")]
+        FakeGitHub.mode = "pause"                   # GitHub asks the panel to wait: the pull requests are not seen
+        self.assertEqual(self.news(), {})
+        self.assertEqual(self.app.state()["github"]["unseen"], "Could not look")
+        with open(self.app._seen_paths()[0], encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["branches"]["theirs-1"]["pr"], "?")
+        # now they are seen: that the branch has a pull request was not known before, and is not news
+        FakeGitHub.mode = "normal"
+        self.app.github.wait_until = 0
+        self.assertEqual(self.news(), {})
+        self.assertEqual(self.app.state()["github"]["unseen"], None)
+        with open(self.app._seen_paths()[0], encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["branches"]["theirs-1"]["pr"], 8)
+        # from here on a change of what it asks is news
+        FakeGitHub.more_pulls = [self.pull_for("theirs-1", 8, "Asked: merge it.")]
+        self.assertEqual(self.news(), {"theirs-1": "asked"})
+
+    def test_a_note_that_cannot_be_read_or_written(self):
+        self.assertEqual(self.news(), {})
+        note = self.app._seen_paths()[0]
+        with open(note, "w") as f:
+            f.write("{ not JSON")
+        self.theirs("theirs-1", new=True)
+        self.assertEqual(self.news(self.again()), {})                   # as at a first start: what waits now is not news
+        with open(note, encoding="utf-8") as f:
+            self.assertIn("theirs-1", json.load(f)["branches"])
+        # no place to write to: the marks then last as long as the panel runs
+        self.app._seen_paths = lambda: [os.path.join(self.sb.tmp, "no", "such", "folder", "note.json")]
+        self.theirs("theirs-2", new=True)
+        self.assertEqual(self.news(), {"theirs-2": "branch"})
+        self.app.mark_seen("theirs-2")
+        self.assertEqual(self.news(), {})
+        self.assertEqual(self.app.errors, collections.deque(maxlen=20))
+
+    def test_git_is_asked_at_once_when_github_shows_a_change_it_does_not_hold(self):
+        now = time.time()
+        self.app._gh_look("full", now)
+        self.assertFalse(self.app._fetch_soon)
+        # someone sends a new state of the branch; GitHub's list of pull requests names it before Git's five minutes are over
+        there = self.theirs("work-1", 2)
+        FakeGitHub.pr_sha = there
+        self.app._gh_look("full", now + 200)
+        self.assertTrue(self.app._fetch_soon)
+        self.assertNotEqual(sh(["git", "rev-parse", "origin/work-1"], self.sb.work).strip(), there)
+        # the panel's thread then asks Git, and the state on GitHub is known here
+        self.app._fetch_soon = False
+        self.app._auto_fetch()
+        self.assertEqual(sh(["git", "rev-parse", "origin/work-1"], self.sb.work).strip(), there)
+        # one question for one change: a change that Git cannot be given is not asked for again and again
+        FakeGitHub.pr_sha = "f" * 40
+        self.app._gh_look("full", now + 400)
+        self.assertTrue(self.app._fetch_soon)
+        self.app._fetch_soon = False
+        self.app._gh_look("full", now + 600)
+        self.assertFalse(self.app._fetch_soon)
+
+
 class RunTests(unittest.TestCase):
     def test_a_program_is_given_its_standard_input_and_no_record_holds_it(self):
         r = panel.run([sys.executable, "-c", "import sys; print(sys.stdin.read().upper())"], tempfile.gettempdir(), stdin=b"quiet words")
@@ -2833,6 +3631,21 @@ class WebTests(unittest.TestCase):
         self.assertEqual(code, 200)
         for word in ("Lean panel report", "Branch main", "git status --short --branch", "Recent actions"):
             self.assertIn(word, r["report"])
+
+    def test_the_routes_of_version_0_10(self):
+        # this project's address is a folder, not github.com: there is no pull request to show, and the page is told so
+        code, p = self.call("/api/pull?number=7")
+        self.assertEqual((code, p["ok"], p["number"]), (200, False, 7))
+        self.assertIn("Pull request #7 is not among the open ones", p["summary"])
+        self.assertEqual(self.call("/api/pull")[0], 400)
+        self.assertEqual(self.call("/api/pull?number=seven")[0], 400)
+        self.assertEqual(self.call("/api/pull?number=7", key=False)[0], 403)
+        self.assertEqual(self.call("/api/seen", {"branch": "no-such-branch"}), (200, {"ok": True}))
+        self.assertEqual(self.call("/api/seen", {}), (200, {"ok": True}))
+        self.assertEqual(self.call("/api/seen", {"branch": "x"}, key=False)[0], 403)
+        code, r = self.call("/api/action", {"name": "merge", "number": 7, "sha": "0" * 40})
+        self.assertEqual((code, r["ok"], r["summary"]), (200, False, "Not merged: the project's address is not on github.com."))
+        self.assertEqual(self.call("/api/action", {"name": "merge", "number": 7, "sha": "0" * 40}, key=False)[0], 403)
 
     def test_the_routes_of_version_0_9_3(self):
         code, p = self.call("/api/newfile/plan?path=" + urllib.parse.quote("Preview/RightGroup.lean"))
@@ -2956,6 +3769,53 @@ class ReviewLeanTests(unittest.TestCase):
     def names(self, d, key):
         return [x["name"] or x["short"] for x in d["changes"][key]]
 
+    def test_the_paper_and_worked_examples(self):
+        # Version 0.10.  A branch names the places in the paper and adds two worked examples, one of them hollow.
+        work = self.sb.work
+        self.review()                                       # (main, so that the branch is compared as Lean holds the results)
+        sh(["git", "checkout", "-q", "-b", "meaning"], work)
+        self.swap("Preview/LeftGroup.lean", "/-- Lemma 1.  If `x ⊗ x = x` then `x = e`. -/", "/-- Lemma 1.  If `x ⊗ x = x` then `x = e`.\nPaper: Lemma 1 -/")
+        self.swap("Preview/LeftGroup.lean", "/-- Theorem.  A semigroup with a left identity and left inverses is a group. -/",
+                  "/-- Theorem.  A semigroup with a left identity and left inverses is a group.\n\nPaper: Theorem 2 -/")
+        self.swap("Preview/LeftGroup.lean", "/-- Lemma 3.  The left identity is also a right identity. -/",
+                  "/-- Lemma 3.  The left identity is also a right identity. Paper: Lemma 1.3 -/")
+        self.swap("Preview/LeftGroup.lean", "variable {G : Type u} [Op G]\n",
+                  "/-- Worked example: the integers, with addition as the operation. -/\ninstance : Op Int := ⟨fun a b => a + b⟩\n\n"
+                  "example : (2 : Int) ⊗ 3 = 5 := rfl\n\n-- example : (2 : Int) ⊗ 2 = 5 := rfl\n\n"
+                  "example (a b : Int) : Op.op a b = Op.op b a := by\n  sorry\n\nvariable {G : Type u} [Op G]\n")
+        r, d = self.review()
+        self.assertEqual(d["mode"], "exact")
+        res = {x["name"]: x for x in d["every"][0]["results"] if x["name"]}
+        self.assertEqual({n: x["paper"] for n, x in res.items() if x["paper"]},
+                         {"Preview.idempotent_eq_e": "Lemma 1", "Preview.e_is_right_id": "Lemma 1.3", "Preview.left_group": "Theorem 2"})
+        self.assertEqual([(p["paper"], p["name"], p["state"]) for p in d["paper"]],
+                         [("Lemma 1", "Preview.idempotent_eq_e", "Proved · no axioms"), ("Lemma 1.3", "Preview.e_is_right_id", "Proved · no axioms"),
+                          ("Theorem 2", "Preview.left_group", "Proved · no axioms")])
+        # the examples: Lean has forgotten them, the panel finds them in the text and ties them to what they name
+        self.assertEqual(d["examples"], 2)
+        first = "example : (2 : Int) ⊗ 3 = 5"
+        self.assertEqual([(e["statement"], e["sorry"]) for e in res["Preview.Op"]["examples"]],
+                         [(first, False), ("example (a b : Int) : Op.op a b = Op.op b a", True)])
+        self.assertEqual([e["statement"] for e in res["Preview.Op.op"]["examples"]], [first, "example (a b : Int) : Op.op a b = Op.op b a"])
+        self.assertEqual(res["Preview.left_group"]["examples"], [])
+        line = res["Preview.Op"]["examples"][0]["line"]
+        self.assertEqual(self.sb.read("Preview/LeftGroup.lean").split("\n")[line - 1], "example : (2 : Int) ⊗ 3 = 5 := rfl")
+        # the hollow one is said twice: in the state of things, and under "Worth a look"; no definition is without an example now
+        self.assertIn("1 worked example contains sorry: Lean accepts it without a proof. See \"Worth a look\".", [l["text"] for l in d["state"] if l["kind"] == "warn"])
+        flags = {f["text"].split(".")[0]: f["items"] for f in d["flags"]}
+        self.assertEqual(flags.get("Worked examples that contain sorry"), ["Preview/LeftGroup.lean, line %d: example (a b : Int) : Op.op a b = Op.op b a" % (line + 4)])
+        self.assertNotIn("Definitions that no worked example mentions", flags)
+        # Lean's own count of results is not touched by an example: the hollow example is no missing proof of a result
+        self.assertEqual(d["waiting"], [])
+        self.assertIn("Review made of the branch meaning against main: 8 results (1 new", r["summary"])
+        # the new instance is among what the branch changes, and the comments that gained a line are listed as changed comments
+        self.assertEqual([x["kind"] for x in d["changes"]["added"]], ["instance"])
+        self.assertEqual(sorted(m["name"] for m in d["changes"]["comments"]), ["Preview.e_is_right_id", "Preview.idempotent_eq_e", "Preview.left_group"])
+        for piece in ("## By the paper's numbering", "| Lemma 1 | `Preview.idempotent_eq_e` (theorem) | Preview/LeftGroup.lean, line ",
+                      "Worked examples that mention it (2):\n\n- `example : (2 : Int) ⊗ 3 = 5` (Preview/LeftGroup.lean, line %d)\n" % line,
+                      "— contains sorry"):
+            self.assertIn(piece, d["text"])
+
     def test_main_then_a_branch_then_changes(self):
         work = self.sb.work
         # ---- main as it stands: nothing to compare, every result listed, and the listing kept ----
@@ -2978,7 +3838,11 @@ class ReviewLeanTests(unittest.TestCase):
         self.assertEqual(every["results"][2]["sig"], 'infixl:70 " ⊗ " => Op.op')
         self.assertEqual([l["kind"] for l in d["state"]][:3], ["ok", "ok", "info"])
         self.assertIn("This is main as it stands on this Mac.", d["state"][2]["text"])
-        self.assertEqual((d["waiting"], d["flags"], d["axioms"]["text"]), ([], [], "No result rests on an axiom."))
+        self.assertEqual((d["waiting"], d["axioms"]["text"]), ([], "No result rests on an axiom."))
+        # (version 0.10) the one definition of the project has no worked example yet, and the review says so
+        self.assertEqual([(f["kind"], f["text"].split(".")[0], f["items"]) for f in d["flags"]],
+                         [("info", "Definitions that no worked example mentions", ["Preview.Op"])])
+        self.assertEqual((d["paper"], d["examples"]), ([], 0))
         self.assertIn("## Every result of the project (7)", d["text"])
         # what was run: Lean's check, then the panel's own Lean program; and nothing of it is left in the project
         cmds = [c["cmd"] for c in r["state"]["activity"][-1]["commands"]]

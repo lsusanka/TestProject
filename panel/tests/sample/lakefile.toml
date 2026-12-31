@@ -1,0 +1,6 @@
+name = "TestProject"
+version = "0.1.0"
+defaultTargets = ["Preview"]
+
+[[lean_lib]]
+name = "Preview"

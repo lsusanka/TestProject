@@ -2055,6 +2055,7 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
     pr_state = "open"
     mergeable = True        # whether GitHub can merge it (None: GitHub has not worked that out yet)
     mergeable_late = 0      # to this many questions about it GitHub still answers "not worked out yet"
+    mergeable_state = "clean"   # GitHub's own word for how things stand with a merge ("blocked": its rules hold it back)
     comments = []           # what was written under it
     reviews = []
     more_pulls = []         # further pull requests that are open
@@ -2069,7 +2070,7 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
         cls.mode, cls.pull, cls.left, cls.reset_in, cls.began, cls.no_pulls = "normal", None, None, 1800, None, False
         cls.good, cls.signed_left = None, 5000
         cls.body, cls.draft, cls.base, cls.head_repo, cls.pr_sha, cls.pr_state, cls.mergeable = None, False, "main", "o/r", None, "open", True
-        cls.comments, cls.reviews, cls.more_pulls, cls.more_runs, cls.mergeable_late = [], [], [], [], 0
+        cls.comments, cls.reviews, cls.more_pulls, cls.more_runs, cls.mergeable_late, cls.mergeable_state = [], [], [], [], 0, "clean"
         cls.merge_code, cls.merge_message, cls.on_merge = None, "", None
         del cls.paths[:]
         del cls.auth[:]
@@ -2143,7 +2144,8 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
             if FakeGitHub.mergeable_late > 0:
                 FakeGitHub.mergeable_late -= 1
                 can = None
-            return self.reply(200, dict(FakeGitHub.pull_item(), merged=FakeGitHub.pr_state == "merged", mergeable=can), count)
+            return self.reply(200, dict(FakeGitHub.pull_item(), merged=FakeGitHub.pr_state == "merged", mergeable=can,
+                                        mergeable_state=FakeGitHub.mergeable_state), count)
         if "/pulls" in self.path:
             pulls = [] if FakeGitHub.no_pulls else ([FakeGitHub.pull_item()] if FakeGitHub.pr_state == "open" else []) + list(FakeGitHub.more_pulls)
             etag = '"pulls-%s"' % hashlib.sha1(json.dumps(pulls, sort_keys=True).encode()).hexdigest()[:12]
@@ -3031,6 +3033,7 @@ class PullTests(SignedCase):
                             ("\n\n**Asked:** read and merge\nmore", "read and merge"),
                             ("asked of you : nothing yet; work in progress.  ", "nothing yet; work in progress."),
                             ("Some text first.\nAsked: no", None), ("Asked:", None), ("", None), (None, None),
+                            ("Asked: approve the statement of `left_group` in `Preview/LeftGroup.lean`.", "approve the statement of left_group in Preview/LeftGroup.lean."),
                             ("Asked: " + "x" * 400, "x" * 300)):
             self.assertEqual(panel.GitHub.asked_of(body), asked, body)
         FakeGitHub.body = "Asked: approve the two statements.\n\nThe statements are in notes.md, and here is a long text: " + "lorem " * 200
@@ -3187,6 +3190,21 @@ class PullTests(SignedCase):
         self.assertEqual((p["can_merge"], p["why_not"]), (False, "The branch clashes with main. Bring main into the branch first."))
         self.assertIn(("bad", "GitHub reports that the branch clashes with main: both changed the same lines. Bring main into the branch first."),
                       [(f["kind"], f["text"]) for f in p["facts"]])
+        # GitHub's rules for main hold it back (a required approval, say): the page says so; the click is left to
+        # the person, and GitHub answers it with its own words
+        FakeGitHub.mergeable, FakeGitHub.mergeable_state = True, "blocked"
+        p = self.page(comments=False)
+        texts = [(f["kind"], f["text"]) for f in p["facts"]]
+        self.assertIn(("ok", "The branch does not clash with main."), texts)
+        self.assertIn(("warn", "GitHub reports that its rules for main hold this pull request back: a required approval or check is missing. "
+                               "GitHub's page says which. If you merge now, GitHub will probably refuse and say why."), texts)
+        self.assertTrue(p["can_merge"])
+        FakeGitHub.merge_code, FakeGitHub.merge_message = 405, "At least 1 approving review is required by reviewers with write access."
+        r = self.merge()
+        self.assertEqual((r["ok"], len(FakeGitHub.merges)), (False, 1))
+        self.assertIn("GitHub cannot merge it as it stands (it says: At least 1 approving review is required by reviewers with write access.)", r["summary"])
+        FakeGitHub.merge_code, FakeGitHub.merge_message, FakeGitHub.mergeable_state = None, "", "clean"
+        del FakeGitHub.merges[:]
         # it has been merged or closed since the list was read
         FakeGitHub.mergeable, FakeGitHub.pr_state = True, "merged"
         p = self.page(comments=False)

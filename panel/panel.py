@@ -1938,7 +1938,8 @@ class GitHub:
             m = cls.ASKED.match(line)
             if not m:
                 return None
-            text = re.sub(r"\s*[*_]{1,2}\s*$", "", m.group(1)).strip()
+            # (shown as plain text in a box, a list and a window: without the backticks that Markdown puts around a name)
+            text = re.sub(r"\s*[*_]{1,2}\s*$", "", m.group(1)).replace("`", "").strip()
             return (text[:300] or None)
         return None
 
@@ -2013,7 +2014,7 @@ class GitHub:
             if not rp or kept is None:
                 return None
             full = "%s/%s" % rp
-            out = dict(kept, comments=[], comments_read=False, note=None, mergeable=None, closed=None, read=now)
+            out = dict(kept, comments=[], comments_read=False, note=None, mergeable=None, held=False, closed=None, read=now)
             if now < self.wait_until:
                 out["note"] = self.wait_text()
                 return out
@@ -2033,6 +2034,8 @@ class GitHub:
                         out["closed"] = "merged" if one.get("merged") else "closed"
                     m = one.get("mergeable")
                     out["mergeable"] = m if isinstance(m, bool) else None
+                    # GitHub's own word for a pull request that its rules for the branch hold back
+                    out["held"] = one.get("mergeable_state") == "blocked"
                     # (the list may be a little older than this reading)
                     body = one.get("body") if isinstance(one.get("body"), str) else ""
                     out["body"], out["asked"] = body[:PR_TEXT_MAX], self.asked_of(body)
@@ -4575,6 +4578,10 @@ class App:
             say("bad", "GitHub reports that the branch clashes with %s: both changed the same lines. Bring %s into the branch first." % (default, default))
             if can:
                 can, why = False, "The branch clashes with %s. Bring %s into the branch first." % (default, default)
+        elif p.get("mergeable") is True and p.get("held"):
+            say("ok", "The branch does not clash with %s." % default)
+            say("warn", "GitHub reports that its rules for %s hold this pull request back: a required approval or check is missing. "
+                "GitHub's page says which. If you merge now, GitHub will probably refuse and say why." % default)
         elif p.get("mergeable") is True:
             say("ok", "The branch does not clash with %s: GitHub can merge it." % default)
         elif not p.get("closed") and not p.get("note"):

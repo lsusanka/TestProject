@@ -79,6 +79,8 @@
     sound: false, lastSound: null, githubSig: null,
     about: null, aboutTimer: null, aboutWait: null, aboutBusy: false, aboutAgain: false, aboutLive: false,      // Lean's word about the place at the cursor
     long: 5,          // seconds; a wait shorter than this ends without pulse, mark or notification
+    arrived: null, began: Date.now(), settled: false,     // work that came to GitHub from someone else (see watchArrivals)
+    pull: null, pullBusy: false,                          // the pull request that the page shows
   };
 
   let KEY = null;
@@ -178,13 +180,13 @@
   // long enough to have walked away from, or the page was not in front when it ended.
   const staysAfter = took => away() || took === undefined || took >= 20;
 
-  // A wait has ended.  e: { box, ok, text, short, took, band, stays }.  The caller draws the top afterwards.
+  // A wait has ended.  e: { box, ok, text, short, took, band, stays, sign }.  The caller draws the top afterwards.
   function waitEnded(e) {
     playSound(!!e.ok);
     if (e.box) S.marks[e.box] = { at: Date.now(), ok: !!e.ok, took: e.took };
     if (e.band !== false && e.text) notice(!!e.ok, e.text, e.stays !== undefined ? e.stays : staysAfter(e.took));
     if (!away()) return;
-    S.titleNote = (e.ok ? "✓ " : "✗ ") + e.short;
+    S.titleNote = (e.sign || (e.ok ? "✓" : "✗")) + " " + e.short;
     S.seenFor = 0;
     showTitle();
     sendNotification(e.text);
@@ -485,7 +487,7 @@
       const row = el("div", { class: "buttons" });
       for (const b of buttons) {
         row.appendChild(el("button", {
-          type: "button", class: b.primary ? "primary" : "", text: b.label, "data-dialog": b.id || b.label,
+          type: "button", class: b.primary ? "primary" : "", text: b.label, "data-dialog": b.id || b.label, "data-focus": b.focus ? "1" : null,
           onclick: async () => {
             err.textContent = "";
             if (!b.check) return close(b.value === undefined ? b.label : b.value);
@@ -498,7 +500,9 @@
       d.appendChild(row);
       content.addEventListener("input", () => { err.textContent = ""; });
       $("overlay").hidden = false;
-      const first = d.querySelector("input[type=text], textarea") || d.querySelector("button.primary") || d.querySelector("button");
+      // The Return key presses the button that has the focus.  As a rule that is the button of the step asked
+      // for; where the step cannot be taken back, the window names another one (`focus`).
+      const first = d.querySelector("button[data-focus]") || d.querySelector("input[type=text], textarea") || d.querySelector("button.primary") || d.querySelector("button");
       if (first) first.focus();
     });
   }
@@ -632,7 +636,10 @@
 
     // Pull request
     if (gh.pr) {
-      fresh.push(chip("Pull request", extLink("#" + gh.pr.number + (gh.unseen ? ", open when last seen" : " open"), gh.pr.url), gh.pr.title, gh.unseen ? "warn" : "accent"));
+      // What it asks of its readers, if its description says so; otherwise its title.
+      const asked = gh.pr.asked ? el("span", { class: "asked", text: "Asked: " + gh.pr.asked }) : gh.pr.title;
+      fresh.push(chip("Pull request", pullLink("#" + gh.pr.number + (gh.unseen ? ", open when last seen" : " open"), gh.pr),
+                      asked, gh.unseen ? "warn" : "accent", gh.pr.asked ? gh.pr.title : null));
     } else {
       const can = gh.compare_url && g.on_github && !g.on_default;
       fresh.push(chip("Pull request", gh.unseen || "None for this branch", can ? extLink("Open one on GitHub", gh.compare_url) : "", missed ? "warn" : ""));
@@ -800,8 +807,11 @@
       name.appendChild(document.createTextNode(w.name));
       name.appendChild(el("span", { class: "here", text: "you are on it" }));
     } else {
-      name.appendChild(el("a", { href: "#", text: w.name, title: "Open this branch in the panel", onclick: e => { e.preventDefault(); switchTo(w.name); } }));
+      name.appendChild(el("a", { href: "#", text: w.name, title: "Open this branch in the panel", onclick: e => { e.preventDefault(); markSeen(w.name); switchTo(w.name); } }));
     }
+    // Someone else put it there, or changed it, and you have not looked at it on this Mac.
+    if (w.new) name.appendChild(el("button", { type: "button", class: "newtag", text: "new", "data-new": w.new,
+                                                title: NEW_WHY[w.new] + "\nClick this mark to remove it.", onclick: () => markSeen(w.name, true) }));
     const last = el("div", { class: "sub" });
     if (b === "passed" || b === "failed" || b === "running") {
       // A rebuild that ran when GitHub was last read may have ended since: say how old that is.
@@ -810,11 +820,61 @@
     }
     if (gh.unseen !== "Not shown") {
       if (last.firstChild) last.appendChild(document.createTextNode(" · "));
-      if (pr) last.appendChild(extLink("pull request #" + pr.number, pr.url));
+      if (pr) last.appendChild(pullLink("pull request #" + pr.number, pr));
       else last.appendChild(document.createTextNode(gh.unseen ? "pull request not seen" : "no pull request yet"));
     }
-    return el("div", { class: "waiting" + (here ? " current" : ""), "data-branch": w.name }, name,
-      el("div", { class: "sub", text: plural(w.ahead, "change") + " · last by " + w.author + (w.time ? ", " + ago(w.time, now) : "") }), last);
+    return el("div", { class: "waiting" + (here ? " current" : "") + (w.new ? " fresh" : ""), "data-branch": w.name }, name,
+      el("div", { class: "sub", text: plural(w.ahead, "change") + " · last by " + w.author + (w.time ? ", " + ago(w.time, now) : "") }), last,
+      pr && pr.asked ? el("div", { class: "sub asked", text: "Asked: " + pr.asked }) : null);
+  }
+
+  // A link that opens a pull request on the panel's own page (see "one pull request" below).
+  function pullLink(text, pr) {
+    return el("a", { href: "#", text, title: "Shows this pull request here: what it says, what was written under it, and Merge.\n" + (pr.title || ""),
+                     onclick: e => { e.preventDefault(); openPull(pr.number); } });
+  }
+
+  const NEW_WHY = {
+    branch: "This branch is new on GitHub since you last looked on this Mac.",
+    changes: "This branch has changes on GitHub that you have not looked at on this Mac.",
+    pull: "A pull request was opened for this branch since you last looked on this Mac.",
+    asked: "What its pull request asks of you has changed since you last looked on this Mac.",
+  };
+
+  // You have looked at this branch as it now stands: its mark "new" goes.
+  async function markSeen(branch, redraw) {
+    try { await api("/api/seen", { branch }); } catch (e) { return; }
+    if (redraw) refresh();
+  }
+
+  // Work that someone else has put on GitHub, or changed there, since you last looked.  What is
+  // found when the page opens is said in the band; what arrives while the page is open is
+  // announced like the end of a wait: sound, the tab's title and a notification as well.
+  function watchArrivals(st) {
+    const g = st.git || {}, gh = st.github || {};
+    const list = (g.waiting || []).filter(w => w.new), now = {};
+    list.forEach(w => { now[w.name] = w.new + " " + w.sha; });
+    const fresh = list.filter(w => !S.arrived || S.arrived[w.name] !== now[w.name]);
+    const first = !S.settled;
+    // "At the start" lasts until the pull requests have been read once (or twenty seconds).
+    if (!gh.unseen || Date.now() - S.began > 20000) S.settled = true;
+    S.arrived = now;
+    if (!fresh.length) return;
+    const prOf = w => (gh.prs || []).find(p => p.head === w.name);
+    let text;
+    if (fresh.length === 1) {
+      const w = fresh[0], pr = prOf(w), ask = pr && pr.asked ? " It asks: " + pr.asked : "";
+      const n = pr ? "pull request #" + pr.number : "";
+      text = w.new === "pull" ? "New on GitHub: " + n + " was opened for the branch " + w.name + "." + ask
+           : w.new === "asked" ? "New on GitHub: " + n + " (branch " + w.name + ") now asks: " + ((pr && pr.asked) || "nothing in particular")
+           : w.new === "changes" ? "New on GitHub: the branch " + w.name + " has changes, the last by " + w.author + "." + (pr ? " Its " + n + " is open." + ask : "")
+           : "New on GitHub: the branch " + w.name + ", last changed by " + w.author + "." + (pr ? " Its " + n + " is open." + ask : "");
+    } else {
+      text = "New on GitHub: " + fresh.length + " branches hold something you have not looked at (" + fresh.map(w => w.name).join(", ") + ").";
+    }
+    text += " Marked \"new\" at the left, under On GitHub.";
+    if (first) notice(true, text, true);
+    else waitEnded({ ok: true, text, short: "New work on GitHub", stays: true, sign: "●" });
   }
 
   // When the pull requests and rebuilds were last read from GitHub.  The line stands apart from the
@@ -850,7 +910,7 @@
     if (gh.error) box.appendChild(el("div", { class: "line small muted", id: "ghError", text: gh.error }));
     if (gh.note) box.appendChild(el("div", { class: "line small muted", id: "ghNote", text: gh.note }));
     if (gh.sign_note) box.appendChild(el("div", { class: "line small muted", id: "ghSign", text: gh.sign_note }));
-    if (gh.pr) box.appendChild(el("div", { class: "line" }, "Pull request: ", extLink("#" + gh.pr.number + " " + gh.pr.title, gh.pr.url)));
+    if (gh.pr) box.appendChild(el("div", { class: "line" }, "Pull request: ", pullLink("#" + gh.pr.number + " " + gh.pr.title, gh.pr)));
     else if (gh.compare_url && g.on_github && !g.on_default) {
       box.appendChild(el("div", { class: "line" }, gh.unseen ? "Whether this branch has a pull request was not seen. " : "No pull request for this branch yet. ", extLink("Open one on GitHub", gh.compare_url)));
     }
@@ -875,7 +935,7 @@
     }
     for (const p of (gh.prs || [])) {
       if (named.has(p.head) || (gh.pr && p.number === gh.pr.number)) continue;
-      box.appendChild(el("div", { class: "line small" }, "Pull request ", extLink("#" + p.number + " " + p.title, p.url), " (branch " + p.head + ")"));
+      box.appendChild(el("div", { class: "line small" }, "Pull request ", pullLink("#" + p.number + " " + p.title, p), " (branch " + p.head + ")"));
     }
     const done = ((g.branches && g.branches.remote) || []).filter(n => n !== def && !named.has(n)).length;
     if (done && waiting.length) box.appendChild(el("div", { class: "line small muted", text: done === 1 ? "1 other branch on GitHub is already in " + def + "." : done + " other branches on GitHub are already in " + def + "." }));
@@ -1359,10 +1419,11 @@
 
   // Lean writes its descriptions in Markdown.  The page draws the small part of Markdown that they
   // use, as text: nothing in a description is run or loaded.
-  function mdBlocks(text) {
+  // `breaks`: the line breaks inside a paragraph are kept, as GitHub keeps them in a pull request.
+  function mdBlocks(text, breaks) {
     const out = [], lines = String(text).replace(/\r\n?/g, "\n").split("\n");
     let para = [], list = null;
-    const endPara = () => { if (para.length) { out.push({ t: "p", text: para.join(" ") }); para = []; } };
+    const endPara = () => { if (para.length) { out.push({ t: "p", text: para.join(breaks ? "\n" : " ") }); para = []; } };
     const endList = () => { if (list) { out.push({ t: "ul", items: list }); list = null; } };
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
@@ -1635,7 +1696,8 @@
   const BUTTON_OF = { get: "get", replay: "get", build: "build", record: "record", send: "send", undo: "undo", switch: "branch", newbranch: "branch", bringmain: "branch",
                       review: "review" };
   const NAME_OF = { get: "Get latest", replay: "Get latest", build: "Check whole project", record: "Record my change", send: "Send to GitHub",
-                    undo: "Undo my edits", switch: "Switch branch", newbranch: "New branch", bringmain: "Bring main into this branch", review: "Review" };
+                    undo: "Undo my edits", switch: "Switch branch", newbranch: "New branch", bringmain: "Bring main into this branch", review: "Review",
+                    merge: "Merge" };
 
   async function doAction(name, extra) {
     if (S.busy) return null;
@@ -1969,10 +2031,11 @@
   const TONE_OF = { proved: "ok", open: "warn", rests: "warn", axiom: "warn", axioms: "warn", unknown: "warn" };
 
   function showReview(on) {
-    document.querySelector("main").classList.toggle("reviewing", !!on);
+    if (on) $("pull").hidden = true;
+    document.querySelector("main").classList.toggle("reviewing", !!on || !$("pull").hidden);
     $("review").hidden = !on;
     if (on) { $("review").scrollTop = 0; reviewAge(); }
-    else if (S.editor) S.editor.focus();
+    else if (S.editor && $("pull").hidden) S.editor.focus();
   }
 
   // A review is of one state of the files.  When the branch has changed since, or a file has been
@@ -2029,6 +2092,7 @@
     return box;
   }
 
+  const EXAMPLES_SHOWN = 12;
   const CHANGED_HOW = {
     body: "Lean prints its statement as before. What changed is its body: what it is defined to be.",
     statement: "Lean prints the statement as before. The difference is in what is not printed: an implicit argument, a universe or an instance.",
@@ -2048,6 +2112,7 @@
                                 onclick: e => { e.preventDefault(); openAt(r.path, r.line); } })) : null,
       gone ? el("span", { class: "rwhere", text: r.path + ", line " + r.line + " (as it was)" })
            : el("a", { href: "#", class: "rwhere", text: r.path + ", line " + r.line, onclick: e => { e.preventDefault(); openAt(r.path, r.line); } }),
+      r.paper ? el("span", { class: "rpaper", text: "Paper: " + r.paper, title: "The place in the paper that this result's comment names, on its line \"Paper: …\"." }) : null,
       el("span", { class: "spacer" }),
       r.state ? el("span", { class: "rmark " + (typeof TONE_OF[r.status] === "string" ? TONE_OF[r.status] : ""), text: r.state }) : null));
     const body = el("div", { class: "about" });
@@ -2060,6 +2125,18 @@
     if (differs) body.appendChild(el("div", { class: "rlabel", text: "Now, as Lean reads it" }));
     if (r.sig) body.appendChild(sigNode(r.sig, r.kind === "notation" || !r.name));
     (r.also || []).forEach(a => body.appendChild(el("p", { class: "lead", text: "Made with it: " + a.kind + " " + a.sig })));
+    const ex = gone ? [] : (r.examples || []);
+    if (ex.length) {
+      body.appendChild(el("div", { class: "rlabel", text: "Worked examples that mention it (" + ex.length + ")",
+                                   title: "Lean checks an example and then forgets it, so the panel finds the examples in the text of the files\nand ties one to this result when the example's statement names it." }));
+      const ul = el("ul", { class: "rexamples" });
+      ex.slice(0, EXAMPLES_SHOWN).forEach(e => ul.appendChild(el("li", null,
+        el("code", { text: e.statement }),
+        el("a", { href: "#", class: "where", text: e.path + ", line " + e.line, onclick: v => { v.preventDefault(); openAt(e.path, e.line); } }),
+        e.sorry ? el("span", { class: "hollow", text: "contains sorry" }) : null)));
+      if (ex.length > EXAMPLES_SHOWN) ul.appendChild(el("li", { class: "where", text: "… and " + (ex.length - EXAMPLES_SHOWN) + " more" }));
+      body.appendChild(ul);
+    }
     if (how === "changed") {
       if (differs) {
         body.appendChild(el("div", { class: "rlabel", text: "Before, as Lean read it" }));
@@ -2173,18 +2250,170 @@
         box.appendChild(w);
       });
     }
+    if ((d.paper || []).length) {
+      h("By the paper's numbering");
+      box.appendChild(el("p", { class: "small muted", text: "Each of these results names its place in the paper, on a line \"Paper: …\" of its comment. "
+        + "The panel shows what the comment says; whether the Lean statement says what the paper says is for you to read." }));
+      const t = el("table", { class: "rtable" }, el("tr", null, el("th", { text: "In the paper" }), el("th", { text: "In Lean" }), el("th", { text: "Where" }), el("th", { text: "State" })));
+      d.paper.forEach(p => t.appendChild(el("tr", null,
+        el("td", { text: p.paper }),
+        el("td", { class: "mono" }, el("a", { href: "#", text: p.name, onclick: e => { e.preventDefault(); openAt(p.path, p.line); } }), " (" + p.kind + ")"),
+        el("td", { text: p.path + ", line " + p.line }),
+        el("td", { text: p.state || "" }))));
+      box.appendChild(t);
+    }
     if (d.listed) {
       // (looked up with `has`: one of Lean's kinds is called "constructor", which every object of the browser answers to)
       const MANY = { class: "classes", inductive: "inductive types", opaque: "opaque declarations" }, ONE = { inductive: "inductive type", opaque: "opaque declaration" };
       const has = (table, k) => Object.prototype.hasOwnProperty.call(table, k);
       const kinds = Object.keys(d.counts).map(k => d.counts[k] + " " + (d.counts[k] === 1 ? (has(ONE, k) ? ONE[k] : k) : (has(MANY, k) ? MANY[k] : k + "s"))).join(", ");
       h("Every result of the project (" + d.total + ")");
-      box.appendChild(el("p", { class: "small muted", text: kinds + ". Each is shown as Lean reads it, with every hypothesis written out. A click on a name opens its file there." }));
+      box.appendChild(el("p", { class: "small muted", text: kinds + ". Each is shown as Lean reads it, with every hypothesis written out. A click on a name opens its file there."
+        + (d.examples ? " The files that Lean reads hold " + plural(d.examples, "worked example") + "." : "") }));
       d.every.forEach(f => {
         box.appendChild(el("div", { class: "rfile", text: f.path }));
         f.results.forEach(r => box.appendChild(resultCard(r, "all")));
       });
     }
+  }
+
+  // ------------------------------------------------------------ one pull request
+  //
+  // What a pull request says, what was written under it, how things stand with it, and the one
+  // step the panel takes on GitHub at your word: the merge.  The panel's program reads it from
+  // GitHub (see pull_page in panel.py); every text of it is drawn as text.
+
+  function showPull(on) {
+    if (on) $("review").hidden = true;
+    document.querySelector("main").classList.toggle("reviewing", !!on || !$("review").hidden);
+    $("pull").hidden = !on;
+    if (on) $("pull").scrollTop = 0;
+    else if (S.editor && $("review").hidden) S.editor.focus();
+  }
+
+  // `quiet`: the page stays as it is until the answer is there.  `fresh`: the pull requests and
+  // rebuilds are read anew first (the button Read again).
+  async function openPull(number, quiet, fresh) {
+    if (S.pullBusy) return;
+    S.pullBusy = true;
+    if (!quiet) {
+      S.pull = { number, title: S.pull && S.pull.number === number ? S.pull.title : null, loading: true };
+      renderPull();
+      showPull(true);
+    }
+    let p = null;
+    try {
+      p = await api("/api/pull?number=" + encodeURIComponent(number) + (fresh ? "&fresh=1" : ""));
+    } catch (e) {
+      p = { ok: false, number, summary: "The panel could not read the pull request: " + e.message };
+    }
+    S.pullBusy = false;
+    S.pull = p;
+    renderPull();
+    refresh();                 // its mark "new" at the left goes
+  }
+
+  const FACT_MARKS = { ok: "✓", warn: "!", bad: "✗", info: "·" };
+  function factList(facts) {
+    const ul = el("ul", { class: "rstate" });
+    (facts || []).forEach(l => ul.appendChild(el("li", { class: l.kind }, el("span", { class: "m", text: FACT_MARKS[l.kind] || "·" }), el("span", { text: l.text }))));
+    return ul;
+  }
+  const dayClock = t => {
+    const d = new Date(t * 1000);
+    return d.getDate() + " " + ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][d.getMonth()] + ", " + clock(t);
+  };
+
+  // What the page shows of a pull request is of one moment.  When GitHub's list no longer shows it
+  // open, or shows its branch in another state, the page says so and Merge waits for Read again.
+  function pullAge(st) {
+    const p = S.pull, gh = (st && st.github) || {};
+    if (!p || !p.ok || p.loading || gh.unseen) return;
+    const now = (gh.prs || []).find(x => x.number === p.number);
+    const stale = !now ? "It is no longer open on GitHub: it was merged or closed."
+                : (now.sha && p.sha && now.sha !== p.sha) ? "Its branch has changed on GitHub since this page read it. Click Read again." : null;
+    if ((p.stale || null) !== stale) { p.stale = stale; renderPull(); }
+  }
+
+  function renderPull() {
+    const p = S.pull, box = clear($("pullBody")), btn = $("pullMergeBtn");
+    if (!p) return;
+    const busy = S.busy || !!(S.st && S.st.busy);
+    const can = !!(p.ok && p.can_merge && !p.stale), why = p.stale || p.why_not || "";
+    $("pullTitle").textContent = "Pull request #" + p.number + (p.title ? ": " + p.title : "");
+    $("pullWhen").textContent = p.loading ? "reading it from GitHub …" : p.read ? "read from GitHub at " + clock(p.read) : "";
+    btn.textContent = "Merge into " + ((p.default) || (S.st && S.st.git.default) || "main") + " …";
+    btn.disabled = !can || busy || !!p.loading;
+    btn.className = can && !busy ? "primary" : "";
+    $("pullBackBtn").className = can ? "" : "primary";
+    btn.title = can
+      ? "Asks GitHub to merge this pull request into " + p.default + ".\nThe panel first shows what it knows and asks you to confirm."
+      : (why ? "The panel will not merge it now: " + why : "Asks GitHub to merge this pull request.");
+    if (p.loading) return;
+    if (!p.ok) { box.appendChild(el("p", { class: "pnote", text: p.summary || "The pull request could not be shown." })); return; }
+    const h = t => box.appendChild(el("h3", { text: t }));
+
+    const facts = el("div", { class: "pfacts" }, "Branch ", el("span", { class: "mono", text: p.head || "?" }), " into ", el("span", { class: "mono", text: p.base || "?" }),
+      p.author ? " · opened by " + p.author : "", p.created ? ", " + dayClock(p.created) : "",
+      p.updated && p.created && p.updated - p.created > 60 ? " · last changed " + dayClock(p.updated) : "", " · ");
+    facts.appendChild(extLink("Open it on GitHub", p.url));
+    box.appendChild(facts);
+    if (p.stale) box.appendChild(el("p", { class: "pnote", id: "pullStale", text: p.stale }));
+    if (p.note) box.appendChild(el("p", { class: "pnote", text: p.note }));
+    if (p.asked) box.appendChild(el("div", { class: "pasked", id: "pullAsked" }, el("span", { class: "k", text: "Asked of its readers" }), p.asked));
+
+    h("How things stand");
+    box.appendChild(factList(p.facts));
+    box.appendChild(el("p", { class: "pmerge" + (can ? "" : " no"), id: "pullMergeLine",
+      text: can ? "The panel can merge it at your word: the button \"" + btn.textContent + "\" is at the top right of this page."
+                : "The panel will not merge it now. " + why }));
+
+    h("What it says");
+    if ((p.body || "").trim()) {
+      const card = el("div", { class: "rcard" }), doc = el("div", { class: "about rdoc", id: "pullText" });
+      mdNodes(mdBlocks(p.body, true)).forEach(n => doc.appendChild(n));
+      card.appendChild(doc);
+      box.appendChild(card);
+    } else {
+      box.appendChild(el("p", { class: "muted", text: "It has no description." }));
+    }
+
+    const said = p.comments || [];
+    h("What was written under it" + (p.comments_read ? " (" + said.length + ")" : ""));
+    if (!p.comments_read) box.appendChild(el("p", { class: "muted", text: "The comments were not read this time. Click Read again." }));
+    else if (!said.length) box.appendChild(el("p", { class: "muted", text: "Nothing yet." }));
+    said.forEach(c => {
+      const card = el("div", { class: "rcard pcomment" });
+      card.appendChild(el("div", { class: "pwho" }, el("b", { text: c.author || "someone" }),
+        " " + (c.kind === "review" ? c.state : "commented") + (c.time ? " · " + dayClock(c.time) : "")));
+      if ((c.body || "").trim()) {
+        const doc = el("div", { class: "about rdoc" });
+        mdNodes(mdBlocks(c.body, true)).forEach(n => doc.appendChild(n));
+        card.appendChild(doc);
+      }
+      box.appendChild(card);
+    });
+    box.appendChild(el("p", { class: "small muted", text: "To write a comment, open the pull request on GitHub: the panel shows comments and does not write them." }));
+  }
+
+  // The merge: asked of GitHub only after you have seen what the panel knows and confirmed.
+  async function mergeFlow() {
+    const p = S.pull;
+    if (!p || !p.ok || !p.can_merge || p.stale || S.busy) return;
+    const content = el("div");
+    content.appendChild(el("p", null, "Pull request #" + p.number + ": ", el("b", { text: p.title || "" })));
+    content.appendChild(el("p", null, "Branch ", el("span", { class: "mono", text: p.head }), " into ", el("span", { class: "mono", text: p.default }), ", as the branch stands on GitHub now (change " + p.short + ")."));
+    if (p.asked) content.appendChild(el("p", { text: "It asks: " + p.asked }));
+    content.appendChild(factList(p.facts));
+    content.appendChild(el("p", { text: "Merging changes " + p.default + " for everyone who works on the project. The panel cannot take a merge back." }));
+    // (the Return key is Cancel here: a merge is not to happen by a stray key)
+    const pick = await openDialog("Merge this pull request into " + p.default + "?", content, [
+      { label: "Cancel", value: null, focus: true }, { label: "Merge into " + p.default, value: "go", primary: true, id: "merge" }]);
+    if (pick !== "go") return;
+    const res = await doAction("merge", { number: p.number, sha: p.sha });
+    if (res && res.ok && res.merged) { S.pull = null; showPull(false); return; }
+    renderPull();
+    if (res && !res.busy) openPull(p.number, true);         // show how things stand now
   }
 
   // Bottom row: which version of the panel is running, and whether a newer one has come to the Mac
@@ -2211,8 +2440,14 @@
     if (!S.leanBusy && st.lean) S.leanView = st.lean;
     watchRebuild(st);
     watchFetch(st);
+    watchArrivals(st);
     renderAll();
     if (!$("review").hidden) reviewAge();
+    if (!$("pull").hidden && S.pull && !S.pull.loading) {
+      pullAge(st);
+      const b = $("pullMergeBtn"), off = !(S.pull.ok && S.pull.can_merge && !S.pull.stale) || S.busy || !!st.busy;
+      if (b.disabled !== off) renderPull();                     // (its Merge button follows what the panel is doing)
+    }
     if (!(S.lastLean && S.lastLean.goals)) renderGoals();   // until Lean is ready, that column says why
     checkFileOnDisk();
     if (changed) { await loadFiles(); renderFiles(); }
@@ -2283,6 +2518,9 @@
     $("reviewBackBtn").addEventListener("click", () => showReview(false));
     $("reviewAgainBtn").addEventListener("click", reviewFlow);
     $("reviewCopyBtn").addEventListener("click", () => { if (S.review) copyText(S.review.text, "Review copied. Paste it where you want to keep it (Command-V).", "The review as text"); });
+    $("pullBackBtn").addEventListener("click", () => showPull(false));
+    $("pullAgainBtn").addEventListener("click", () => { if (S.pull) openPull(S.pull.number, false, true); });
+    $("pullMergeBtn").addEventListener("click", mergeFlow);
     $("quitBtn").addEventListener("click", quit);
     $("activityBtn").addEventListener("click", () => { S.showActivity = !S.showActivity; renderActivity(); });
     $("notifyBtn").addEventListener("click", toggleNotify);
@@ -2312,6 +2550,6 @@
   }
 
   window.LeanPanel = { state: S, scheduleNotes, playSound, lineForClaude, placeAt, inComment, mdBlocks, signatureName, flowSignature, nameCol,
-                       renderReview, showReview };          // for tests and for looking around in the browser's console
+                       renderReview, showReview, openPull, renderPull, showPull };          // for tests and for looking around in the browser's console
   start();
 })();

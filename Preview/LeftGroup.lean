@@ -21,9 +21,15 @@ class Op (G : Type u) where
 
 infixl:70 " ⊗ " => Op.op
 
+/-- Worked example: the integers, with addition as the operation. -/
+instance : Op Int := ⟨fun a b => a + b⟩
+
+example : (2 : Int) ⊗ 3 = 5 := rfl
+
 variable {G : Type u} [Op G]
 
-/-- Lemma 1.  If `x ⊗ x = x` then `x = e`. -/
+/-- Lemma 1.  If `x ⊗ x = x` then `x = e`.
+Paper: Lemma 1 -/
 theorem idempotent_eq_e
     (assoc : ∀ a b c : G, (a ⊗ b) ⊗ c = a ⊗ (b ⊗ c))
     (e : G)
@@ -39,7 +45,8 @@ theorem idempotent_eq_e
     _ = x' ⊗ x            := by rw [hx]
     _ = e                 := hx'
 
-/-- Lemma 2.  A left inverse is also a right inverse. -/
+/-- Lemma 2.  A left inverse is also a right inverse.
+Paper: Lemma 2 -/
 theorem left_inv_is_right_inv
     (assoc : ∀ a b c : G, (a ⊗ b) ⊗ c = a ⊗ (b ⊗ c))
     (e : G)
@@ -55,7 +62,8 @@ theorem left_inv_is_right_inv
     _ = g ⊗ (e ⊗ g')          := by rw [h]
     _ = g ⊗ g'                := by rw [left_id g']
 
-/-- Lemma 3.  The left identity is also a right identity. -/
+/-- Lemma 3.  The left identity is also a right identity.
+Paper: Lemma 3 -/
 theorem e_is_right_id
     (assoc : ∀ a b c : G, (a ⊗ b) ⊗ c = a ⊗ (b ⊗ c))
     (e : G)
@@ -71,7 +79,8 @@ theorem e_is_right_id
     _ = e ⊗ g                := by rw [h']
     _ = g                    := left_id g
 
-/-- Theorem.  A semigroup with a left identity and left inverses is a group. -/
+/-- Theorem.  A semigroup with a left identity and left inverses is a group.
+Paper: Theorem -/
 theorem left_group
     (assoc : ∀ a b c : G, (a ⊗ b) ⊗ c = a ⊗ (b ⊗ c))
     (h : ∃ eL : G, (∀ g : G, eL ⊗ g = g) ∧ (∀ g : G, ∃ gL : G, gL ⊗ g = eL)) :

@@ -475,31 +475,83 @@
   // ------------------------------------------------------------ dialogs and menu
 
   let dialogClose = null;
+  // A button of a window that goes ahead with something (every button but Cancel and Close) does not answer
+  // at once.  It answers once the window has been open for DIALOG_WAIT, and never to the second click of a
+  // double click.  If the click that opened the window lies on or beside the button, it answers a click only
+  // after the pointer has been moved as well.  So a double click on the button that opened the window cannot
+  // also answer the window, and neither can any number of clicks in one place.  (On 31 December 2026 a test
+  // found that in a small page the window's "Merge into main" opened exactly under the page's own
+  // "Merge into main …", and a double click there merged.)
+  // Until it answers, such a button is drawn pale (class "notyet").  It is not switched off with `disabled`:
+  // browsers differ in what they report about the pointer over a disabled button.
+  const DIALOG_WAIT = 1000, DIALOG_NEAR = 12, DIALOG_MOVE = 8, DIALOG_FROM = 1500;
+  let lastPress = null;                                       // where and when the pointer was last pressed
+  document.addEventListener("pointerdown", e => { lastPress = { x: e.clientX, y: e.clientY, at: performance.now() }; }, true);
+
   function openDialog(title, content, buttons) {
     return new Promise(resolve => {
       const d = clear($("dialog"));
       const err = el("div", { class: "err" });
-      const close = v => { $("overlay").hidden = true; dialogClose = null; resolve(v); };
+      const opened = performance.now();
+      // The click that opened this window, if a click did.  (A key leaves no place.)
+      const from = lastPress && opened - lastPress.at < DIALOG_FROM ? { x: lastPress.x, y: lastPress.y } : null;
+      const guarded = [];                                     // { btn, held }: held = the opening click lies on or beside it
+      let moved = false, timer = null;
+      const onPointer = e => {
+        if (from && !moved && Math.hypot(e.clientX - from.x, e.clientY - from.y) > DIALOG_MOVE) { moved = true; release(); }
+      };
+      // drawn as answering: the first second is over, and the pointer has left the place of the opening click
+      const ready = g => performance.now() - opened >= DIALOG_WAIT && !(g.held && !moved);
+      // A click answers if the button is ready and the click is not the second of a double click (detail 2 or more).
+      // The Return key and the space bar (detail 0) are not clicks in a place: for them the first second is enough.
+      const answers = (g, ev) => performance.now() - opened >= DIALOG_WAIT && !(ev && ev.detail > 1) && (ready(g) || !!(ev && ev.detail === 0));
+      const release = () => {
+        for (const g of guarded) {
+          if (!ready(g)) continue;
+          g.btn.classList.remove("notyet");
+          g.btn.removeAttribute("aria-disabled");
+          if (g.held) g.btn.removeAttribute("title");
+        }
+      };
+      const close = v => {
+        clearTimeout(timer);
+        document.removeEventListener("pointermove", onPointer, true);
+        document.removeEventListener("pointerdown", onPointer, true);
+        $("overlay").hidden = true; dialogClose = null; resolve(v);
+      };
       dialogClose = () => close(null);
       d.appendChild(el("h1", { text: title }));
       d.appendChild(content);
       d.appendChild(err);
       const row = el("div", { class: "buttons" });
       for (const b of buttons) {
-        row.appendChild(el("button", {
-          type: "button", class: b.primary ? "primary" : "", text: b.label, "data-dialog": b.id || b.label, "data-focus": b.focus ? "1" : null,
-          onclick: async () => {
+        const g = b.value === null ? null : { btn: null, held: false };      // Cancel and Close answer at once
+        const btn = el("button", {
+          type: "button", class: (b.primary ? "primary" : "") + (g ? " notyet" : ""), text: b.label, "data-dialog": b.id || b.label, "data-focus": b.focus ? "1" : null,
+          "aria-disabled": g ? "true" : null,
+          onclick: async ev => {
+            if (g && !answers(g, ev)) return;
             err.textContent = "";
             if (!b.check) return close(b.value === undefined ? b.label : b.value);
             const r = await b.check();
             if (typeof r === "string") { err.textContent = r; return; }
             close(r);
           },
-        }));
+        });
+        if (g) { g.btn = btn; guarded.push(g); }
+        row.appendChild(btn);
       }
       d.appendChild(row);
       content.addEventListener("input", () => { err.textContent = ""; });
       $("overlay").hidden = false;
+      for (const g of guarded) {
+        const r = g.btn.getBoundingClientRect();
+        g.held = !!from && from.x >= r.left - DIALOG_NEAR && from.x <= r.right + DIALOG_NEAR && from.y >= r.top - DIALOG_NEAR && from.y <= r.bottom + DIALOG_NEAR;
+        if (g.held) g.btn.title = "This button opened under the pointer. Move the pointer, then click it.\nA second click in the same place does not answer this window.";
+      }
+      document.addEventListener("pointermove", onPointer, true);
+      document.addEventListener("pointerdown", onPointer, true);
+      timer = setTimeout(release, DIALOG_WAIT + 20);
       // The Return key presses the button that has the focus.  As a rule that is the button of the step asked
       // for; where the step cannot be taken back, the window names another one (`focus`).
       const first = d.querySelector("button[data-focus]") || d.querySelector("input[type=text], textarea") || d.querySelector("button.primary") || d.querySelector("button");

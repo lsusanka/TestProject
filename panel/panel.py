@@ -31,7 +31,7 @@ import platform
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
-VERSION = "0.10 (31 December 2026)"
+VERSION = "0.10.1 (31 December 2026)"
 PROGRAM = os.path.abspath(__file__)
 HERE = os.path.dirname(PROGRAM)
 PAGE_DIR = os.path.join(HERE, "page")

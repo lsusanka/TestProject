@@ -256,6 +256,10 @@ main.reviewing > #left, main.reviewing > #center, main.reviewing > #right { disp
 #dialog .check { display: flex; gap: 8px; align-items: center; padding: 2px 0; font-weight: 400; margin: 0; }
 #dialog .buttons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
 #dialog .err { color: var(--bad); margin-top: 8px; }
+/* a button of a window that does not answer yet: during the window's first second, or until the pointer has moved */
+#dialog button.notyet { opacity: 0.45; cursor: default; }
+#dialog button.notyet:hover { border-color: var(--line); }
+#dialog button.primary.notyet:hover { border-color: var(--accent); }
 #dialog pre.diff { font-family: var(--mono); font-size: 12px; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px; max-height: 30vh; overflow: auto; white-space: pre; margin: 6px 0 0; }
 .diff .add { color: var(--ok); } .diff .del { color: var(--bad); } .diff .hdr { color: var(--muted); }
 #dialog textarea { width: 100%; height: 40vh; font-family: var(--mono); font-size: 12px; }

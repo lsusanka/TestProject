@@ -728,6 +728,23 @@ class PageTests(unittest.TestCase):
         for word in ("#review, #pull {", "#reviewBody, #pullBody {", ".newtag {", ".waiting.fresh {", "table.rtable"):
             self.assertIn(word, css)
 
+    def test_version_0_10_1_a_window_is_not_answered_by_the_click_that_opened_it(self):
+        # Up to version 0.10 the second click of a double click could answer a window whose button opened
+        # under the pointer.  In a small page that was so for "Merge into main": a double click on the page's
+        # own button merged before the window had been seen.  (Found on 31 December 2026, by a test in Chrome.)
+        # These tests run no browser; they hold the lines of the rule in place.
+        for word in ("const DIALOG_WAIT = 1000,",
+                     "const g = b.value === null ? null : { btn: null, held: false };",        # Cancel and Close answer at once
+                     'class: (b.primary ? "primary" : "") + (g ? " notyet" : "")',
+                     "if (g && !answers(g, ev)) return;",
+                     "!(ev && ev.detail > 1)",                                                 # never the second click of a double click
+                     "const ready = g => performance.now() - opened >= DIALOG_WAIT && !(g.held && !moved);",
+                     'document.addEventListener("pointermove", onPointer, true);',
+                     "timer = setTimeout(release, DIALOG_WAIT + 20);"):
+            self.assertIn(word, self.js)
+        with open(os.path.join(PANEL_DIR, "page", "style.css"), "r", encoding="utf-8") as f:
+            self.assertIn("#dialog button.notyet {", f.read())
+
     def test_version_0_9_4_has_its_places(self):
         for word in ('data-act="review"', 'id="review"', 'id="reviewTitle"', 'id="reviewWhen"', 'id="reviewBody"', 'id="reviewCopyBtn"',
                      'id="reviewAgainBtn"', 'id="reviewBackBtn"'):

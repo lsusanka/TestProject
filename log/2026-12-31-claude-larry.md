@@ -132,3 +132,33 @@ with Python 3.8, 3.9 and 3.13.
 **Not checked, later.** Version 0.10.1 on a Mac, and in Firefox or Safari.
 The panel's word of new work with its page in front. The three other items
 under "Not checked" above.
+
+**Later still.**
+
+- Larry merged pull request #26 with the panel's **Merge into main**, on a
+  Mac that was on `main` and still ran version 0.10. One click brought the
+  window, and the merge followed his click on the window's button. He then
+  started version 0.10.1 there.
+- On that Mac, in Firefox, the window "Start a new branch" of version 0.10.1
+  showed its button **Start the branch** pale for about a second and then
+  full blue. So the first item under "Not checked, later" is checked, except
+  for Safari and for the two other Macs.
+- The instructions for people were brought to version 0.10.1.
+
+**Went wrong, later still.** It took three rounds of steps to see that pale
+second, and the fault lay in Claude's steps.
+
+- One step described what would appear after the next click. It was read, as
+  a step is, as something to find at once, and it could not be found.
+- Two names were too much alike: the entry **Start a new branch …** in the
+  Branch list, and the button **Start the branch** in the window that the
+  entry opens. Claude had warned against a click on the second, which made a
+  click on the first look risky too.
+- Claude had written the steps from the page's code and had not tried those
+  clicks with version 0.10.1 first. It tried them after the second report.
+- In a project with many branches the Branch list is long, and the entry
+  **Start a new branch …** stands at its very end, out of sight until the
+  list is scrolled.
+
+A step holds one action and what follows it. Where two names are alike, a
+step says where each one stands. And steps are tried before they are given.

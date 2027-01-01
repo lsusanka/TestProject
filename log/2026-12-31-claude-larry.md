@@ -69,3 +69,66 @@ times before that pull request, and every rebuild passed.
 that arrives while the page is open. A merge from the panel by an invited
 collaborator. Rules on `main` on GitHub's side. Whether a later chat finds
 `CLAUDE.md` by itself and acts on the sentence as the file says.
+
+**Later the same day.**
+
+- The panel's word of new work was tried on a Mac, in Firefox, with the
+  panel's page behind another window. Claude sent the branch of pull request
+  #25. Git on the Mac learned of it about twenty seconds later, and all five
+  signals came: two rising notes, a notification on the desktop, the tab's
+  title, the band with what the pull request asks, and the mark on the branch
+  in the left column. The first item under "Not checked" above is therefore
+  checked, for a page that is not in front.
+- Larry merged pull request #25 with the panel's **Merge into main**. GitHub
+  then showed #24 as merged as well, because the branch of #25 was built on
+  it. All 25 pull requests were merged, and GitHub's rebuild of `main`
+  passed.
+- The instructions for people were brought up to date a second time.
+
+**Went wrong, later.**
+
+- Claude's steps for the merge of #25 gave the band's ending for a Mac that
+  is on `main`. The Mac had the branch open, the band ended otherwise, and
+  the steps did not lead back to `main`. Where the page's words depend on the
+  state, steps have to give each variant.
+- After that merge it was not certain that the window "Merge this pull
+  request into main?" had been seen. The panel keeps no note of the window,
+  so its record could not say. Claude then looked for a way to merge without
+  seeing it, and a test in Chrome found one. The window opens in the upper
+  middle of the page. In a page with very little room, about 800 to 900 wide
+  and 400 to 440 high with a band showing, the window's button **Merge into
+  main** lay exactly under the page's own **Merge into main …**. A double
+  click there opened the window and answered it: 7 times out of 7, against a
+  stand-in for GitHub.
+- That fault very probably played no part in the merge of #25. A picture of
+  the page taken four minutes earlier shows it with about 1700 by 1200 of
+  room, and at such a size the two buttons lie far apart: the second click of
+  a double click falls beside the window and closes it. The merge then came
+  from a click on the window's own button. It is a fault of version 0.10 all
+  the same. A step that cannot be taken back must not be answered by the
+  second half of a double click.
+
+**Decided, later.** Larry gave his word for the repair, version 0.10.1 of the
+panel (pull request #26). In every window of the panel, a button that goes
+ahead with something waits for the window's first second, never answers the
+second click of a double click, and, if the click that opened the window lies
+on it, waits until the pointer has moved. **Cancel** and **Close** answer at
+once.
+
+**Checks, later.** Version 0.10 in Chrome against the stand-in: 3,077 sizes
+of the page, from 700 by 400 to 2600 by 1440, without a band and with a short
+and a long one, in two states of the Mac. The two buttons coincided at 7
+sizes, all with the Mac on `main`. Version 0.10.1 the same way, at 3,073
+sizes: at the 6 sizes where the buttons coincided, a double click, five
+clicks 40 milliseconds apart, ten clicks 300 milliseconds apart and a second
+click after 1.4 seconds without moving the pointer merged nothing, and a
+click after the pointer had moved merged each time. At seven ordinary sizes,
+168 double, triple and repeated clicks merged nothing in either version. A
+click on the window's button 0.06 seconds after the window opened did
+nothing, and the button answered from 1.02 seconds. A walk through the whole
+page of 0.10.1 showed the same texts as with 0.10. The panel's 168 tests pass
+with Python 3.8, 3.9 and 3.13.
+
+**Not checked, later.** Version 0.10.1 on a Mac, and in Firefox or Safari.
+The panel's word of new work with its page in front. The three other items
+under "Not checked" above.

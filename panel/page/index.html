@@ -22,6 +22,7 @@
     <button type="button" data-act="record" title="Records your saved changes on your Mac, with your name, the time and a message.&#10;Runs: git add, then git commit">Record my change</button>
     <button type="button" data-act="send" title="Copies your recorded changes to GitHub.&#10;Runs: git push">Send to GitHub</button>
     <button type="button" data-act="undo" title="Puts files back as they were last recorded.&#10;Runs: git checkout HEAD -- file">Undo my edits</button>
+    <button type="button" data-act="review" title="Shows what to read before a branch goes into main: the statements and definitions it adds or changes,&#10;the proofs that are missing, the axioms, and every result of the project as Lean reads it.&#10;Runs: lake build, then a Lean program of the panel that lists the results">Review</button>
     <span class="spacer"></span>
     <button type="button" id="reportBtn" title="Copies a description of the present state, with the last commands and their answers, for pasting into a chat with Claude">Copy report for Claude</button>
     <button type="button" id="quitBtn" title="Stops the panel's program">Quit</button>
@@ -38,11 +39,17 @@
       <div id="results"></div>
     </section>
     <section>
-      <h2>Files</h2>
+      <div class="headrow">
+        <h2>Files</h2>
+        <span class="spacer"></span>
+        <button type="button" id="newFileBtn" title="Makes a new, empty file in the project and opens it.&#10;For a Lean file the panel offers to add the line that imports it.">New file …</button>
+        <button type="button" id="logBtn" title="Opens your own log file for today, and makes it first if it is not there:&#10;in the folder log, named by today's date and your first name.">Today's log</button>
+      </div>
       <div id="files"></div>
     </section>
     <section>
       <h2>On GitHub</h2>
+      <div id="ghRead" class="small muted" hidden></div>
       <div id="github"></div>
     </section>
     <section>
@@ -65,22 +72,59 @@
 
   <aside id="right">
     <section id="goalBox">
-      <h2 id="goalTitle">Lean at this line</h2>
+      <div class="headrow">
+        <h2 id="goalTitle">Lean at this line</h2>
+        <span class="spacer"></span>
+        <button type="button" id="copyLineBtn" title="Copies this line with the lines around it, what Lean knows before and after it,&#10;and Lean's messages about it, for pasting into a chat with Claude">Copy this line for Claude</button>
+      </div>
       <div id="goals"></div>
+    </section>
+    <section id="aboutBox" hidden>
+      <h2 id="aboutTitle">At the cursor</h2>
+      <div id="about"></div>
     </section>
     <section id="msgBox">
       <h2 id="msgTitle">Lean's messages</h2>
       <div id="messages"></div>
     </section>
   </aside>
+
+  <section id="review" hidden>
+    <div id="reviewBar">
+      <h2 id="reviewTitle">Review</h2>
+      <span id="reviewWhen" class="small muted"></span>
+      <span class="spacer"></span>
+      <button type="button" id="reviewCopyBtn" title="Copies the whole review as text, for pasting into the pull request on GitHub, your log or a chat with Claude">Copy the review as text</button>
+      <button type="button" id="reviewAgainBtn" title="Makes the review afresh, from the files as they are now">Review again</button>
+      <button type="button" id="reviewBackBtn" class="primary">Back to the files</button>
+    </div>
+    <div id="reviewBody"></div>
+  </section>
+
+  <section id="pull" hidden>
+    <div id="pullBar">
+      <h2 id="pullTitle">Pull request</h2>
+      <span id="pullWhen" class="small muted"></span>
+      <span class="spacer"></span>
+      <button type="button" id="pullMergeBtn" disabled title="Asks GitHub to merge this pull request into the main branch.&#10;The panel first shows what it knows and asks you to confirm.">Merge …</button>
+      <button type="button" id="pullAgainBtn" title="Reads this pull request from GitHub afresh">Read again</button>
+      <button type="button" id="pullBackBtn" class="primary">Back to the files</button>
+    </div>
+    <div id="pullBody"></div>
+  </section>
 </main>
 
 <footer id="activity">
   <div id="lastAction">
     <span id="lastText"></span>
     <span class="spacer"></span>
-    <button type="button" id="notifyBtn" class="quiet" title="When on, your Mac shows a notification when a long wait ends while this page is not in front:&#10;GitHub's rebuild, a long check by Lean, the fetch of Mathlib.">Notifications: off</button>
-    <button type="button" id="activityBtn" title="Shows the commands the panel ran and what they answered">Show commands</button>
+    <span id="panelVersion" class="small muted" title="The version of the panel that is running. The panel prints the same line in the terminal when it starts."></span>
+    <span id="panelNewer" class="small" hidden></span>
+    <span id="footButtons">
+      <button type="button" id="soundBtn" class="quiet" title="When on, two short notes mark the end of a long wait:&#10;rising when it ended well, falling when it did not.">Sound: off</button>
+      <button type="button" id="notifyBtn" class="quiet" title="When on, a notification is sent when a long wait ends while this page is not in front:&#10;GitHub's rebuild, a long check by Lean, the fetch of Mathlib.">Notifications: off</button>
+      <button type="button" id="activityBtn" title="Shows the commands the panel ran and what they answered">Show commands</button>
+    </span>
   </div>
   <div id="activityList" hidden></div>
 </footer>

@@ -141,9 +141,21 @@ aside section { margin-bottom: 16px; }
 #results.stale { opacity: 0.55; }
 .badge { font-size: 11px; border-radius: 5px; padding: 0 5px; background: var(--warn-bg); color: var(--warn); margin-left: 6px; white-space: nowrap; }
 .line { padding: 2px 0; overflow-wrap: anywhere; }
+#ghRead { padding: 0 0 2px; }
 .commit { font-size: 12px; padding: 3px 0; border-top: 1px solid var(--line); }
 .commit:first-child { border-top: none; }
 .commit .who { color: var(--muted); }
+/* the work that waits on GitHub */
+.waiting { padding: 4px 0; border-top: 1px solid var(--line); }
+.waiting .name { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.waiting.current .name { font-weight: 600; }
+.waiting .here { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; font-weight: 400; font-size: 11px; color: var(--muted); margin-left: 6px; white-space: nowrap; }
+.waiting .sub { font-size: 11.5px; color: var(--muted); }
+.waiting .sub .bad { color: var(--bad); font-weight: 600; }
+.headrow { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.headrow h2 { margin: 0; }
+.headrow button { font-size: 12px; white-space: nowrap; padding: 2px 9px; }
+#dialog .commits { margin: 0 0 10px; max-height: 26vh; overflow: auto; }
 
 /* Lean panel */
 .goalblock { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); margin-bottom: 8px; }
@@ -153,6 +165,65 @@ aside section { margin-bottom: 16px; }
 .goalblock .turn { font-weight: 700; }
 .goalblock .new { background: var(--ok-bg); }
 .goalblock .case { color: var(--muted); }
+/* Lean's word about the name, tactic or expression at the cursor */
+.about { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 1px 9px 3px; }
+.about pre { margin: 6px 0; font-family: var(--mono); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.about pre.sig .b, .about pre.sig .c { padding-left: 4ch; text-indent: -2ch; }
+.about pre.sig .c { font-weight: 700; }
+.about p { margin: 6px 0; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.about ul { margin: 6px 0; padding-left: 18px; font-size: 13px; line-height: 1.45; }
+.about h3 { margin: 8px 0 4px; font-size: 13px; font-weight: 600; }
+.about code { font-family: var(--mono); font-size: 12.5px; background: var(--active-line); border-radius: 3px; padding: 0 3px; }
+.about hr { border: 0; border-top: 1px dashed var(--line); margin: 6px -9px; }
+.about .lead { font-size: 12px; color: var(--muted); margin: 6px 0 -3px; }
+#left .headrow { flex-wrap: wrap; row-gap: 4px; }
+
+/* The review, and the page of one pull request: one wide page in place of the three columns. */
+main.reviewing > #left, main.reviewing > #center, main.reviewing > #right { display: none; }
+#review, #pull { grid-column: 1 / -1; overflow: auto; min-height: 0; background: var(--bg); }
+#reviewBar, #pullBar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--line); }
+#reviewBar h2, #pullBar h2 { margin: 0; font-size: 15px; }
+#reviewWhen.stale { color: var(--warn); font-weight: 600; }
+#reviewBody, #pullBody { max-width: 980px; margin: 0 auto; padding: 6px 18px 40px; }
+#reviewBody h3, #pullBody h3 { font-size: 15px; margin: 24px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+#reviewBody h4, #pullBody h4 { font-size: 13px; margin: 16px 0 6px; }
+#reviewBody p, #pullBody p { margin: 6px 0; font-size: 13px; line-height: 1.45; }
+#reviewBody .rstate, #pullBody .rstate, #dialog .rstate { list-style: none; margin: 8px 0; padding: 0; }
+#reviewBody .rstate li, #pullBody .rstate li, #dialog .rstate li { display: flex; gap: 8px; font-size: 13px; line-height: 1.45; padding: 3px 0; }
+#reviewBody .rstate .m, #pullBody .rstate .m, #dialog .rstate .m { flex: none; width: 16px; text-align: center; font-weight: 700; }
+#reviewBody .rstate li.ok .m, #pullBody .rstate li.ok .m, #dialog .rstate li.ok .m { color: var(--ok); }
+#reviewBody .rstate li.warn, #pullBody .rstate li.warn, #dialog .rstate li.warn { color: var(--warn); }
+#reviewBody .rstate li.bad, #pullBody .rstate li.bad, #dialog .rstate li.bad { color: var(--bad); }
+#reviewBody .rstate li.info .m, #pullBody .rstate li.info .m, #dialog .rstate li.info .m { color: var(--muted); }
+#reviewBody .rsum, #pullBody .rsum { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+#reviewBody .rsum span, #pullBody .rsum span { font-size: 12px; border: 1px solid var(--line); border-radius: 12px; padding: 1px 10px; background: var(--panel); }
+#reviewBody .rsum span.n, #pullBody .rsum span.n { border-color: var(--accent); color: var(--accent); }
+.rcard { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 8px 12px; margin: 8px 0; }
+.rcard .rhead { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.rcard .rkind { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.rcard .rname { font-family: var(--mono); font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
+.rcard .rwhere { font-size: 12px; color: var(--muted); }
+.rcard .rmark { font-size: 12px; white-space: nowrap; }
+.rcard .rmark.ok { color: var(--ok); } .rcard .rmark.warn { color: var(--warn); } .rcard .rmark.bad { color: var(--bad); }
+.rcard .about { border: 0; padding: 0; background: none; }
+.rcard .rdoc p { color: var(--muted); }
+.rcard .rlabel { font-size: 12px; color: var(--muted); margin: 8px 0 -2px; }
+.rcard .rnote { font-size: 13px; margin: 6px 0 2px; }
+.rdiff { margin: 6px 0; font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--code-bg); padding: 4px 0; }
+.rdiff div { padding: 0 8px; }
+.rdiff .at { color: var(--muted); font-size: 11.5px; }
+.rdiff .minus { background: var(--bad-bg); }
+.rdiff .plus { background: var(--ok-bg); }
+#reviewBody .rflag, #pullBody .rflag { font-size: 13px; margin: 8px 0; }
+#reviewBody .rflag ul, #reviewBody ul.rlist, #pullBody .rflag ul, #pullBody ul.rlist { margin: 4px 0; padding-left: 20px; font-size: 13px; line-height: 1.5; }
+#reviewBody .rfile, #pullBody .rfile { font-family: var(--mono); font-size: 13px; font-weight: 600; margin: 16px 0 4px; }
+#dialog .plan { min-height: 2.6em; }
+#dialog .plan.bad { color: var(--bad); }
+#dialog .caution { color: var(--warn); background: var(--warn-bg); padding: 6px 9px; border-radius: 6px; }
+#dialog label.tick { display: flex; gap: 7px; align-items: flex-start; font-weight: 400; }
+#dialog label.tick input { margin-top: 3px; }
 .msg { border-left: 3px solid var(--line); padding: 4px 8px; margin-bottom: 6px; cursor: pointer; background: var(--panel); border-radius: 0 6px 6px 0; }
 .msg:hover { background: var(--active-line); }
 .msg .where { font-size: 11.5px; color: var(--muted); }
@@ -163,8 +234,12 @@ aside section { margin-bottom: 16px; }
 
 /* ---------- bottom ---------- */
 #activity { background: var(--panel); border-top: 1px solid var(--line); padding: 6px 12px; }
-#lastAction { display: flex; align-items: center; gap: 10px; }
-#lastText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+/* One line where there is room.  In a narrow window the buttons go to a second line, at the right. */
+#lastAction { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+#lastText { flex: 1000 1 12em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#panelVersion, #panelNewer { white-space: nowrap; }
+#footButtons { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+#panelNewer { color: var(--warn); background: var(--warn-bg); padding: 2px 8px; border-radius: 5px; }
 #activityList { max-height: 38vh; overflow: auto; margin-top: 6px; }
 .act { border-top: 1px solid var(--line); padding: 6px 0; }
 .act .t { color: var(--muted); font-size: 12px; }
@@ -181,6 +256,10 @@ aside section { margin-bottom: 16px; }
 #dialog .check { display: flex; gap: 8px; align-items: center; padding: 2px 0; font-weight: 400; margin: 0; }
 #dialog .buttons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
 #dialog .err { color: var(--bad); margin-top: 8px; }
+/* a button of a window that does not answer yet: during the window's first second, or until the pointer has moved */
+#dialog button.notyet { opacity: 0.45; cursor: default; }
+#dialog button.notyet:hover { border-color: var(--line); }
+#dialog button.primary.notyet:hover { border-color: var(--accent); }
 #dialog pre.diff { font-family: var(--mono); font-size: 12px; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px; max-height: 30vh; overflow: auto; white-space: pre; margin: 6px 0 0; }
 .diff .add { color: var(--ok); } .diff .del { color: var(--bad); } .diff .hdr { color: var(--muted); }
 #dialog textarea { width: 100%; height: 40vh; font-family: var(--mono); font-size: 12px; }
@@ -188,3 +267,38 @@ aside section { margin-bottom: 16px; }
 #menu .head { font-size: 11.5px; color: var(--muted); padding: 5px 8px 2px; }
 #toast { position: fixed; left: 50%; bottom: 60px; transform: translateX(-50%); background: var(--text); color: var(--bg); border-radius: 8px; padding: 8px 14px; z-index: 60; max-width: 80vw; }
 #stopped { max-width: 560px; margin: 18vh auto; padding: 0 20px; }
+
+/* What the review adds for the paper's numbering and the worked examples. */
+.rcard .rpaper { font-size: 12px; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; white-space: nowrap; }
+.rcard .rexamples { list-style: none; margin: 4px 0 2px; padding: 0; }
+.rcard .rexamples li { font-size: 12.5px; padding: 2px 0; }
+.rcard .rexamples code { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.rcard .rexamples .where { font-size: 12px; color: var(--muted); margin-left: 6px; white-space: nowrap; }
+.rcard .rexamples .hollow { font-size: 12px; color: var(--warn); font-weight: 600; margin-left: 6px; white-space: nowrap; }
+table.rtable { border-collapse: collapse; font-size: 13px; margin: 8px 0; }
+table.rtable th { text-align: left; font-weight: 600; font-size: 12px; color: var(--muted); padding: 3px 14px 3px 0; border-bottom: 1px solid var(--line); }
+table.rtable td { padding: 4px 14px 4px 0; border-bottom: 1px solid var(--line); vertical-align: baseline; }
+table.rtable td.mono { overflow-wrap: anywhere; }
+
+/* The page of one pull request. */
+#pullBody .pfacts { font-size: 13px; color: var(--muted); margin: 14px 0 4px; }
+#pullBody .pasked { border: 1px solid var(--accent); background: var(--accent-bg); border-radius: 8px; padding: 8px 12px; margin: 12px 0; font-size: 14px; }
+#pullBody .pasked .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); display: block; }
+#pullBody .pmerge { font-size: 13px; margin: 8px 0; }
+#pullBody .pmerge.no { color: var(--warn); }
+#pullBody .rdoc p, #dialog .rdoc p { white-space: pre-line; }
+#pullBody .rcard .rdoc p { color: var(--text); }
+#pullBody .pwho { font-size: 12px; color: var(--muted); }
+#pullBody .pwho b { color: var(--text); font-weight: 600; }
+#pullBody .pnote { color: var(--warn); }
+
+/* Work on GitHub that you have not looked at yet. */
+.newtag {
+  font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
+  font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; border-radius: 5px;
+  padding: 0 5px; margin-left: 6px; background: var(--accent); color: var(--panel); cursor: pointer; white-space: nowrap;
+  border: 0;
+}
+.waiting.fresh { border-left: 3px solid var(--accent); padding-left: 6px; margin-left: -9px; }
+.waiting .sub.asked { color: var(--text); }
+.chip .s .asked { color: var(--text); }
